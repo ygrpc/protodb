@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -42,6 +43,12 @@ func buildCrudResp(rowsAffected int64, oldMsg, newMsg proto.Message, msgFormat i
 
 func executeCrud(ctx context.Context, meta http.Header, req *protodb.CrudReq, db sqldb.DB, permission TfnProtodbCrudPermission) (*protodb.CrudResp, proto.Message, error) {
 	_ = ctx
+	if req == nil {
+		return nil, nil, fmt.Errorf("crud request is nil")
+	}
+	if err := validateCrudResultTypeSupported(req); err != nil {
+		return nil, nil, err
+	}
 
 	dbmsg, ok := msgstore.GetMsg(req.TableName, true)
 	if !ok {
@@ -167,7 +174,14 @@ func executeCrud(ctx context.Context, meta http.Header, req *protodb.CrudReq, db
 }
 
 func HandleCrud(ctx context.Context, meta http.Header, req *protodb.CrudReq, fnGetDb TfnProtodbGetDb, fnCrudPermission TfnProtodbCrudPermission) (resp *protodb.CrudResp, err error) {
-	db, err := fnGetDb(meta, req.SchemeName, req.TableName, true)
+	if req == nil {
+		return nil, fmt.Errorf("crud request is nil")
+	}
+	if fnGetDb == nil {
+		return nil, fmt.Errorf("crud database resolver is nil")
+	}
+	writable := req.Code != protodb.CrudReqCode_SELECTONE
+	db, err := fnGetDb(meta, req.SchemeName, req.TableName, writable)
 	if err != nil {
 		return nil, err
 	}
@@ -185,6 +199,15 @@ func HandleCrud(ctx context.Context, meta http.Header, req *protodb.CrudReq, fnG
 }
 
 func HandleTableQuery(ctx context.Context, meta http.Header, req *protodb.TableQueryReq, fnGetDb TfnProtodbGetDb, fnTableQueryPermission TfnTableQueryPermission, fnSend TfnSendQueryResp) (err error) {
+	if req == nil {
+		return fmt.Errorf("table query request is nil")
+	}
+	if fnGetDb == nil {
+		return fmt.Errorf("table query database resolver is nil")
+	}
+	if fnSend == nil {
+		return fmt.Errorf("table query response sender is nil")
+	}
 	sendErr := func(err error) error {
 		resp := &protodb.QueryResp{
 			ResponseNo:  0,
@@ -252,7 +275,7 @@ func HandleTableQuery(ctx context.Context, meta http.Header, req *protodb.TableQ
 			resp.ResponseEnd = false
 			err = fnSend(resp)
 			if err != nil {
-				return fmt.Errorf("send msg fail: %w", err)
+				return newQueryResponseSendError(err)
 			}
 			respNo++
 			respBatchSize = 0
@@ -267,19 +290,31 @@ func HandleTableQuery(ctx context.Context, meta http.Header, req *protodb.TableQ
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, errQueryResponseSend) {
+			return err
+		}
 		return sendErr(fmt.Errorf("tablequery %s err: %w", TableQueryReq.TableName, err))
 	}
 
 	resp.ResponseEnd = true
 	err = fnSend(resp)
 	if err != nil {
-		return sendErr(fmt.Errorf("send msg fail, %w", err))
+		return newQueryResponseSendError(err)
 	}
 
 	return nil
 }
 
 func HandleQuery(ctx context.Context, meta http.Header, req *protodb.QueryReq, fnGetDb TfnProtodbGetDb, fnSend TfnSendQueryResp) error {
+	if req == nil {
+		return fmt.Errorf("query request is nil")
+	}
+	if fnGetDb == nil {
+		return fmt.Errorf("query database resolver is nil")
+	}
+	if fnSend == nil {
+		return fmt.Errorf("query response sender is nil")
+	}
 
 	sendErr := func(err error) error {
 		resp := &protodb.QueryResp{
@@ -306,10 +341,14 @@ func HandleQuery(ctx context.Context, meta http.Header, req *protodb.QueryReq, f
 	if err != nil {
 		return sendErr(fmt.Errorf("generate query sql for %s err: %w", req.QueryName, err))
 	}
+	if fnGetResultMsg == nil {
+		return sendErr(fmt.Errorf("query %s result message factory is nil", req.QueryName))
+	}
 
-	var resultMsg proto.Message
-
-	resultMsg = fnGetResultMsg(true)
+	resultMsg := fnGetResultMsg(true)
+	if resultMsg == nil {
+		return sendErr(fmt.Errorf("query %s result message is nil", req.QueryName))
+	}
 
 	// Determine which fields to scan
 	resultColumns := req.ResultColumnNames
@@ -372,7 +411,7 @@ func HandleQuery(ctx context.Context, meta http.Header, req *protodb.QueryReq, f
 			resp.ResponseEnd = false
 			err = fnSend(resp)
 			if err != nil {
-				return sendErr(fmt.Errorf("send msg fail, %w", err))
+				return newQueryResponseSendError(err)
 			}
 			respNo++
 			respBatchSize = 0
@@ -394,8 +433,24 @@ func HandleQuery(ctx context.Context, meta http.Header, req *protodb.QueryReq, f
 	resp.ResponseEnd = true
 	err = fnSend(resp)
 	if err != nil {
-		return sendErr(fmt.Errorf("send msg fail, %w", err))
+		return newQueryResponseSendError(err)
 	}
 	return nil
 
+}
+
+var errQueryResponseSend = errors.New("query response send failed")
+
+func newQueryResponseSendError(err error) error {
+	return fmt.Errorf("%w: %w", errQueryResponseSend, err)
+}
+
+func validateCrudResultTypeSupported(req *protodb.CrudReq) error {
+	switch req.Code {
+	case protodb.CrudReqCode_INSERT, protodb.CrudReqCode_DELETE:
+		if req.ResultType == protodb.CrudResultType_OldMsgAndNewMsg {
+			return fmt.Errorf("result type %s is not supported for %s", req.ResultType.String(), req.Code.String())
+		}
+	}
+	return nil
 }

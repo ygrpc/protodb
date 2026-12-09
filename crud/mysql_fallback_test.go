@@ -104,6 +104,20 @@ func TestMysqlSupportsReturning(t *testing.T) {
 	}
 }
 
+func TestSQLBuildersRejectEmptyInsertAndUpdates(t *testing.T) {
+	msg, desc := newUserMessage(t, 1, "", nil)
+	_, _, err := dbBuildSqlInsert(msg, 1, "", "User", desc, desc.Fields(), sqldb.Postgres, false)
+	if err == nil {
+		t.Fatal("expected empty insert error")
+	}
+	if _, _, err := dbBuildSqlUpdate(msg, 1, "", "User", desc, desc.Fields(), sqldb.Postgres, false); err == nil {
+		t.Fatal("expected empty update error")
+	}
+	if _, _, err := dbBuildSqlUpdatePartial(msg, []string{"id"}, "", "User", desc, desc.Fields(), sqldb.Postgres, false); err == nil {
+		t.Fatal("expected empty partial update error")
+	}
+}
+
 func TestMysqlPopulateInsertPrimaryKey_FromLastInsertID(t *testing.T) {
 	msg, msgDesc := newUserMessage(t, 0, "alice", []string{"a", "b"})
 	idField := msgDesc.Fields().ByName("id")
@@ -113,6 +127,54 @@ func TestMysqlPopulateInsertPrimaryKey_FromLastInsertID(t *testing.T) {
 	}
 	if got := msg.ProtoReflect().Get(idField).Int(); got != 7 {
 		t.Fatalf("unexpected id: %d", got)
+	}
+}
+
+func TestMysqlCloneMessageWithInsertPrimaryKeyDoesNotMutateOriginal(t *testing.T) {
+	msg, msgDesc := newUserMessage(t, 0, "alice", nil)
+	idField := msgDesc.Fields().ByName("id")
+
+	cloned, err := mysqlCloneMessageWithInsertPrimaryKey(msg, msgDesc, msgDesc.Fields(), sqlmock.NewResult(7, 1))
+	if err != nil {
+		t.Fatalf("mysqlCloneMessageWithInsertPrimaryKey: %v", err)
+	}
+	if got := msg.ProtoReflect().Get(idField).Int(); got != 0 {
+		t.Fatalf("original id = %d, want unchanged zero", got)
+	}
+	if got := cloned.ProtoReflect().Get(idField).Int(); got != 7 {
+		t.Fatalf("cloned id = %d, want 7", got)
+	}
+}
+
+func TestMysqlPopulateInsertPrimaryKeyRejectsInt32Overflow(t *testing.T) {
+	idOptions := &descriptorpb.FieldOptions{}
+	proto.SetExtension(idOptions, protodb.E_Pdb, &protodb.PDBField{Primary: true, NoInsert: true})
+	file := &descriptorpb.FileDescriptorProto{
+		Syntax:  strPtr("proto3"),
+		Name:    strPtr("crud_mysql_int32_test.proto"),
+		Package: strPtr("test"),
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: strPtr("NarrowKey"),
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name:    strPtr("id"),
+				Number:  int32Ptr(1),
+				Label:   descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:    descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+				Options: idOptions,
+			}},
+		}},
+	}
+	fd, err := protodesc.NewFile(file, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc := fd.Messages().ByName("NarrowKey")
+	msg := dynamicpb.NewMessage(desc)
+	if err := mysqlPopulateInsertPrimaryKey(msg, desc, desc.Fields(), sqlmock.NewResult(1<<31, 1)); err == nil {
+		t.Fatal("expected int32 overflow error")
+	}
+	if msg.ProtoReflect().Has(desc.Fields().ByName("id")) {
+		t.Fatal("overflow mutated the message")
 	}
 }
 

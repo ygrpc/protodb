@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"unicode/utf8"
 
 	"connectrpc.com/connect"
 	"github.com/ygrpc/protodb"
@@ -38,12 +39,15 @@ func NewTconnectrpcProtoDbSrvHandlerImpl(fnGetCrudDb TfnProtodbGetDb, fnCrudPerm
 	}
 	return &TconnectrpcProtoDbSrvHandlerImpl{
 		FnGetDb:                   fnGetCrudDb,
-		fnCrudPermissionMap:       fnCrudPermission,
-		fnTableQueryPermissionMap: fnTableQueryPermission,
+		fnCrudPermissionMap:       copyCrudPermissionMap(fnCrudPermission),
+		fnTableQueryPermissionMap: copyTableQueryPermissionMap(fnTableQueryPermission),
 	}
 }
 
 func (this *TconnectrpcProtoDbSrvHandlerImpl) Crud(ctx context.Context, req *connect.Request[protodb.CrudReq]) (resp *connect.Response[protodb.CrudResp], err error) {
+	if req == nil || req.Msg == nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("crud request is nil"))
+	}
 	meta := req.Header()
 	CrudMsg := req.Msg
 
@@ -89,17 +93,15 @@ func (this *TconnectrpcProtoDbSrvHandlerImpl) Crud(ctx context.Context, req *con
 }
 
 func (this *TconnectrpcProtoDbSrvHandlerImpl) TableQuery(ctx context.Context, req *connect.Request[protodb.TableQueryReq], ss *connect.ServerStream[protodb.QueryResp]) error {
+	if req == nil || req.Msg == nil {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("table query request is nil"))
+	}
+	if ss == nil {
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("table query response stream is nil"))
+	}
 	meta := req.Header()
 
-	ygrpcErrHeaderStr := meta.Get(YgrpcErrHeader)
-	ygrpcErrHeader := len(ygrpcErrHeaderStr) > 0
-	ygrpcerrmaxlen := 0
-	if ygrpcErrHeader {
-		ygrpcerrmax := meta.Get(YgrpcErrMax)
-		if len(ygrpcerrmax) > 0 {
-			ygrpcerrmaxlen, _ = strconv.Atoi(ygrpcerrmax)
-		}
-	}
+	ygrpcErrHeader, ygrpcerrmaxlen := parseYgrpcErrStreamConfig(meta)
 
 	sendErr := func(err error) error {
 		resp := &protodb.QueryResp{
@@ -109,15 +111,7 @@ func (this *TconnectrpcProtoDbSrvHandlerImpl) TableQuery(ctx context.Context, re
 			MsgFormat:   0,
 			ResponseEnd: true,
 		}
-		if ygrpcErrHeader {
-			errStr := err.Error()
-			if ygrpcerrmaxlen > 0 {
-				if len(errStr) > ygrpcerrmaxlen {
-					errStr = errStr[:ygrpcerrmaxlen]
-				}
-			}
-			ss.ResponseHeader().Set(YgrpcErr, errStr)
-		}
+		setYgrpcErrStreamMetadata(ss, err.Error(), ygrpcErrHeader, ygrpcerrmaxlen)
 
 		return ss.Send(resp)
 	}
@@ -130,14 +124,8 @@ func (this *TconnectrpcProtoDbSrvHandlerImpl) TableQuery(ctx context.Context, re
 	}
 
 	fnSend := func(resp *protodb.QueryResp) error {
-		if len(resp.ErrInfo) > 0 && ygrpcErrHeader {
-			errStr := resp.ErrInfo
-			if ygrpcerrmaxlen > 0 {
-				if len(errStr) > ygrpcerrmaxlen {
-					errStr = errStr[:ygrpcerrmaxlen]
-				}
-			}
-			ss.ResponseHeader().Set(YgrpcErr, errStr)
+		if len(resp.ErrInfo) > 0 {
+			setYgrpcErrStreamMetadata(ss, resp.ErrInfo, ygrpcErrHeader, ygrpcerrmaxlen)
 		}
 		return ss.Send(resp)
 	}
@@ -145,29 +133,75 @@ func (this *TconnectrpcProtoDbSrvHandlerImpl) TableQuery(ctx context.Context, re
 }
 
 func (this *TconnectrpcProtoDbSrvHandlerImpl) Query(ctx context.Context, req *connect.Request[protodb.QueryReq], ss *connect.ServerStream[protodb.QueryResp]) error {
+	if req == nil || req.Msg == nil {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("query request is nil"))
+	}
+	if ss == nil {
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("query response stream is nil"))
+	}
 	meta := req.Header()
 
-	ygrpcErrHeaderStr := meta.Get(YgrpcErrHeader)
-	ygrpcErrHeader := len(ygrpcErrHeaderStr) > 0
-	ygrpcerrmaxlen := 0
-	if ygrpcErrHeader {
-		ygrpcerrmax := meta.Get(YgrpcErrMax)
-		if len(ygrpcerrmax) > 0 {
-			ygrpcerrmaxlen, _ = strconv.Atoi(ygrpcerrmax)
-		}
-	}
+	ygrpcErrHeader, ygrpcerrmaxlen := parseYgrpcErrStreamConfig(meta)
 	fnSend := func(resp *protodb.QueryResp) error {
-		if len(resp.ErrInfo) > 0 && ygrpcErrHeader {
-			errStr := resp.ErrInfo
-			if ygrpcerrmaxlen > 0 {
-				if len(errStr) > ygrpcerrmaxlen {
-					errStr = errStr[:ygrpcerrmaxlen]
-				}
-			}
-			ss.ResponseHeader().Set(YgrpcErr, errStr)
+		if len(resp.ErrInfo) > 0 {
+			setYgrpcErrStreamMetadata(ss, resp.ErrInfo, ygrpcErrHeader, ygrpcerrmaxlen)
 		}
 		return ss.Send(resp)
 	}
 	return HandleQuery(ctx, req.Header(), req.Msg, this.FnGetDb, fnSend)
 
+}
+
+func copyCrudPermissionMap(src map[string]TfnProtodbCrudPermission) map[string]TfnProtodbCrudPermission {
+	copied := make(map[string]TfnProtodbCrudPermission, len(src))
+	for key, value := range src {
+		copied[key] = value
+	}
+	return copied
+}
+
+func copyTableQueryPermissionMap(src map[string]TfnTableQueryPermission) map[string]TfnTableQueryPermission {
+	copied := make(map[string]TfnTableQueryPermission, len(src))
+	for key, value := range src {
+		copied[key] = value
+	}
+	return copied
+}
+
+func parseYgrpcErrStreamConfig(meta interface{ Get(string) string }) (bool, int) {
+	if meta == nil {
+		return false, 0
+	}
+	enabled := len(meta.Get(YgrpcErrHeader)) > 0
+	maxLen := 0
+	if enabled {
+		if maxValue := meta.Get(YgrpcErrMax); len(maxValue) > 0 {
+			maxLen, _ = strconv.Atoi(maxValue)
+		}
+	}
+	return enabled, maxLen
+}
+
+func setYgrpcErrStreamMetadata(ss *connect.ServerStream[protodb.QueryResp], errStr string, enabled bool, maxLen int) {
+	if !enabled {
+		return
+	}
+	errStr = truncateUTF8Bytes(errStr, maxLen)
+	ss.ResponseHeader().Set(YgrpcErr, errStr)
+	ss.ResponseTrailer().Set(YgrpcErr, errStr)
+}
+
+func truncateUTF8Bytes(s string, maxLen int) string {
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+	end := 0
+	for end < len(s) {
+		_, size := utf8.DecodeRuneInString(s[end:])
+		if end+size > maxLen {
+			break
+		}
+		end += size
+	}
+	return s[:end]
 }

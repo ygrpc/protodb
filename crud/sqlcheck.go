@@ -2,7 +2,13 @@ package crud
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 	"unicode"
+	"unicode/utf8"
+
+	"github.com/puzpuzpuz/xsync/v4"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // ColumnNameCheckMethod enum of  ColumnNameCheckMethod
@@ -15,14 +21,75 @@ const (
 	ColumnNameCheckMethodInWhereOrResult
 )
 
-// Lookup table for allowed expression operators - O(1) lookup instead of strings.ContainsRune
-var allowedExprChars = [256]bool{}
+const (
+	maxSQLExpressionLength = 1024
+	maxSQLExpressionDepth  = 32
+)
+
+var sqlExpressionFunctionWhitelist = xsync.NewMap[string, struct{}]()
 
 func init() {
-	// Initialize lookup table for allowed expression characters
-	for _, c := range "()+-*/%:[]><,='" {
-		allowedExprChars[c] = true
+	for _, name := range []string{
+		"lower", "upper", "trim", "coalesce", "count", "sum", "min", "max",
+		"avg", "abs", "round", "to_char", "date_trunc",
+	} {
+		sqlExpressionFunctionWhitelist.Store(name, struct{}{})
 	}
+}
+
+// RegisterSQLExpressionFunction 动态添加允许在查询结果表达式中调用的 SQL 函数。
+// 只有显式加入白名单后，pg_*、lo_* 等高风险函数才会被允许，调用方应审慎授权。
+func RegisterSQLExpressionFunction(name string) error {
+	normalized, err := normalizeSQLExpressionFunctionName(name)
+	if err != nil {
+		return err
+	}
+	sqlExpressionFunctionWhitelist.Store(normalized, struct{}{})
+	return nil
+}
+
+// UnregisterSQLExpressionFunction 动态移除查询结果表达式的函数白名单项。
+func UnregisterSQLExpressionFunction(name string) bool {
+	normalized, err := normalizeSQLExpressionFunctionName(name)
+	if err != nil {
+		return false
+	}
+	_, existed := sqlExpressionFunctionWhitelist.LoadAndDelete(normalized)
+	return existed
+}
+
+// IsSQLExpressionFunctionAllowed 查询函数是否位于表达式白名单中。
+func IsSQLExpressionFunctionAllowed(name string) bool {
+	normalized, err := normalizeSQLExpressionFunctionName(name)
+	if err != nil {
+		return false
+	}
+	_, ok := sqlExpressionFunctionWhitelist.Load(normalized)
+	return ok
+}
+
+// AllowedSQLExpressionFunctions 返回当前表达式函数白名单快照。
+func AllowedSQLExpressionFunctions() []string {
+	result := make([]string, 0)
+	sqlExpressionFunctionWhitelist.Range(func(key string, _ struct{}) bool {
+		result = append(result, key)
+		return true
+	})
+	sort.Strings(result)
+	return result
+}
+
+func normalizeSQLExpressionFunctionName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", fmt.Errorf("sql expression function name is empty")
+	}
+	for i, c := range name {
+		if c > 127 || !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || i > 0 && c >= '0' && c <= '9') {
+			return "", fmt.Errorf("sql expression function name %q contains invalid character", name)
+		}
+	}
+	return strings.ToLower(name), nil
 }
 
 func checkSQLColumnsIsNoInjection(columns []string, checkMethod ColumnNameCheckMethod) (err error) {
@@ -31,7 +98,6 @@ func checkSQLColumnsIsNoInjection(columns []string, checkMethod ColumnNameCheckM
 		case ColumnNameCheckMethodStrict:
 			err = checkSQLColumnsIsNoInjectionStrict(column)
 		case ColumnNameCheckMethodInWhereOrResult:
-			// Allow expressions in Where Keys and Result Columns
 			err = checkSQLColumnsIsNoInjectionInWhere(column)
 		}
 		if err != nil {
@@ -42,17 +108,14 @@ func checkSQLColumnsIsNoInjection(columns []string, checkMethod ColumnNameCheckM
 }
 
 func checkSQLColumnsIsNoInjectionStrict(columnName string) error {
-	// Strict identifiers for table names or critical fields
 	return validateIdentifier(columnName)
 }
 
 func checkSQLColumnsIsNoInjectionInWhere(columnName string) error {
-	// Expressions allowed for calculations and formatting
 	return validateExpression(columnName)
 }
 
 // Strict identifier (alphanumeric, _, .)
-// Optimized: single pass with fast ASCII path
 func validateIdentifier(name string) error {
 	if name == "*" {
 		return nil
@@ -63,22 +126,17 @@ func validateIdentifier(name string) error {
 
 	isAllDigits := true
 	for _, c := range name {
-		// Fast path for ASCII characters
 		if c < 128 {
-			// ASCII letter: A-Z (65-90) or a-z (97-122)
 			if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '.' {
 				isAllDigits = false
 				continue
 			}
-			// ASCII digit: 0-9 (48-57)
 			if c >= '0' && c <= '9' {
 				continue
 			}
-			// Invalid ASCII character
 			return fmt.Errorf("identifier %s contains invalid character %c", name, c)
 		}
 
-		// Slow path for non-ASCII (Unicode) characters
 		if unicode.IsLetter(c) {
 			isAllDigits = false
 		} else if !unicode.IsDigit(c) {
@@ -93,176 +151,322 @@ func validateIdentifier(name string) error {
 	return nil
 }
 
-// Relaxed validation for Expressions
-// Optimized: Complete single-pass validation
-// 1. Character whitelist + comment detection
-// 2. Parentheses and brackets balance
-// 3. O(1) character lookup for operators
-// 4. Fast ASCII path to avoid unicode function calls
-// 5. Keyword detection in the same loop (no regex)
-func validateExpression(expr string) error {
-	if expr == "*" {
-		return nil
-	}
+type sqlExpressionTokenKind uint8
+
+const (
+	sqlExprTokenIdentifier sqlExpressionTokenKind = iota
+	sqlExprTokenNumber
+	sqlExprTokenString
+	sqlExprTokenSymbol
+)
+
+type sqlExpressionToken struct {
+	kind  sqlExpressionTokenKind
+	value string
+}
+
+func tokenizeSQLExpression(expr string) ([]sqlExpressionToken, error) {
 	if len(expr) == 0 {
-		return fmt.Errorf("expression empty")
+		return nil, fmt.Errorf("expression empty")
+	}
+	if len(expr) > maxSQLExpressionLength {
+		return nil, fmt.Errorf("expression exceeds %d bytes", maxSQLExpressionLength)
 	}
 
-	// Single-pass validation: all checks in one loop
-	parenBalance := 0
-	bracketBalance := 0
-	prevChar := rune(0)
-
-	// For keyword detection
-	wordStart := 0
-	inWord := false
-
-	for i, c := range expr {
-		// Check for comment patterns (-- and /*)
-		if c == '-' && prevChar == '-' {
-			return fmt.Errorf("expression contains comment identifier '--'")
-		}
-		if c == '*' && prevChar == '/' {
-			return fmt.Errorf("expression contains comment identifier '/*'")
-		}
-
-		// Track parentheses balance
-		if c == '(' {
-			parenBalance++
-		} else if c == ')' {
-			parenBalance--
-			if parenBalance < 0 {
-				return fmt.Errorf("expression has unbalanced parentheses")
-			}
-		}
-
-		// Track bracket balance
-		if c == '[' {
-			bracketBalance++
-		} else if c == ']' {
-			bracketBalance--
-			if bracketBalance < 0 {
-				return fmt.Errorf("expression has unbalanced brackets")
-			}
-		}
-
-		// Keyword detection: build words and check
-		isLetter := false
-		if c < 128 {
-			isLetter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
-		} else {
-			isLetter = unicode.IsLetter(c)
-		}
-
-		if isLetter {
-			if !inWord {
-				wordStart = i
-				inWord = true
-			}
-		} else {
-			// End of word - check if it's dangerous
-			if inWord {
-				if isDangerousKeywordRange(expr, wordStart, i) {
-					return fmt.Errorf("expression contains dangerous keyword '%s'", expr[wordStart:i])
-				}
-				inWord = false
-			}
-		}
-
-		// Character whitelist check with fast ASCII path
-		if c < 128 {
-			// Fast path for ASCII characters
-			// ASCII letter: A-Z (65-90) or a-z (97-122)
-			if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '.' || c == ' ' {
-				prevChar = c
-				continue
-			}
-			// ASCII digit: 0-9 (48-57)
-			if c >= '0' && c <= '9' {
-				prevChar = c
-				continue
-			}
-			// Use lookup table for operators (O(1))
-			if allowedExprChars[c] {
-				prevChar = c
-				continue
-			}
-			// Invalid ASCII character
-			return fmt.Errorf("expression contains invalid character '%c'", c)
-		}
-
-		// Slow path for non-ASCII (Unicode) characters
-		if unicode.IsLetter(c) || unicode.IsDigit(c) {
-			prevChar = c
+	tokens := make([]sqlExpressionToken, 0, len(expr)/2+1)
+	for i := 0; i < len(expr); {
+		c := expr[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
 			continue
 		}
 
-		return fmt.Errorf("expression contains invalid character '%c'", c)
+		if c == '\'' {
+			end := i + 1
+			closed := false
+			for end < len(expr) {
+				ch := expr[end]
+				if ch == '\'' {
+					if end+1 < len(expr) && expr[end+1] == '\'' {
+						end += 2
+						continue
+					}
+					closed = true
+					end++
+					break
+				}
+				if ch == '\\' {
+					return nil, fmt.Errorf("expression string literal contains ambiguous backslash escape")
+				}
+				if ch < 0x20 || ch == 0x7f {
+					return nil, fmt.Errorf("expression string literal contains control character")
+				}
+				end++
+			}
+			if !closed {
+				return nil, fmt.Errorf("expression has unterminated string literal")
+			}
+			tokens = append(tokens, sqlExpressionToken{kind: sqlExprTokenString, value: expr[i:end]})
+			i = end
+			continue
+		}
+
+		if c == '-' && i+1 < len(expr) && expr[i+1] == '-' {
+			return nil, fmt.Errorf("expression contains comment identifier '--'")
+		}
+		if c == '/' && i+1 < len(expr) && expr[i+1] == '*' {
+			return nil, fmt.Errorf("expression contains comment identifier '/*'")
+		}
+
+		if isSQLExpressionIdentStart(c) {
+			end := i + 1
+			for end < len(expr) && isSQLExpressionIdentPart(expr[end]) {
+				end++
+			}
+			tokens = append(tokens, sqlExpressionToken{kind: sqlExprTokenIdentifier, value: expr[i:end]})
+			i = end
+			continue
+		}
+
+		if c >= '0' && c <= '9' || c == '.' && i+1 < len(expr) && expr[i+1] >= '0' && expr[i+1] <= '9' {
+			end := scanSQLExpressionNumber(expr, i)
+			tokens = append(tokens, sqlExpressionToken{kind: sqlExprTokenNumber, value: expr[i:end]})
+			i = end
+			continue
+		}
+
+		for _, op := range []string{"->>", "::", "->", ">=", "<=", "<>", "!=", "||"} {
+			if strings.HasPrefix(expr[i:], op) {
+				tokens = append(tokens, sqlExpressionToken{kind: sqlExprTokenSymbol, value: op})
+				i += len(op)
+				goto nextToken
+			}
+		}
+
+		if strings.ContainsRune("()+-*/%[],=<>", rune(c)) {
+			tokens = append(tokens, sqlExpressionToken{kind: sqlExprTokenSymbol, value: string(c)})
+			i++
+			continue
+		}
+
+		return nil, fmt.Errorf("expression contains invalid character %q", c)
+	nextToken:
 	}
 
-	// Check last word if any
-	if inWord {
-		if isDangerousKeywordRange(expr, wordStart, len(expr)) {
-			return fmt.Errorf("expression contains dangerous keyword '%s'", expr[wordStart:])
+	if len(tokens) == 0 {
+		return nil, fmt.Errorf("expression empty")
+	}
+	return tokens, nil
+}
+
+func isSQLExpressionIdentStart(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' || c >= utf8.RuneSelf
+}
+
+func isSQLExpressionIdentPart(c byte) bool {
+	return isSQLExpressionIdentStart(c) || c >= '0' && c <= '9'
+}
+
+func scanSQLExpressionNumber(expr string, start int) int {
+	i := start
+	for i < len(expr) && expr[i] >= '0' && expr[i] <= '9' {
+		i++
+	}
+	if i < len(expr) && expr[i] == '.' {
+		i++
+		for i < len(expr) && expr[i] >= '0' && expr[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(expr) && (expr[i] == 'e' || expr[i] == 'E') {
+		exp := i + 1
+		if exp < len(expr) && (expr[exp] == '+' || expr[exp] == '-') {
+			exp++
+		}
+		digits := exp
+		for digits < len(expr) && expr[digits] >= '0' && expr[digits] <= '9' {
+			digits++
+		}
+		if digits > exp {
+			i = digits
+		}
+	}
+	return i
+}
+
+var blockedSQLExpressionKeywords = map[string]struct{}{
+	"or": {}, "and": {}, "from": {}, "join": {}, "drop": {}, "exec": {},
+	"union": {}, "alter": {}, "grant": {}, "sleep": {}, "select": {}, "update": {},
+	"delete": {}, "insert": {}, "revoke": {}, "execute": {}, "prepare": {}, "declare": {},
+	"truncate": {}, "pg_sleep": {}, "benchmark": {}, "where": {}, "having": {}, "limit": {},
+	"offset": {}, "into": {}, "with": {}, "copy": {}, "create": {}, "set": {},
+	"case": {}, "when": {}, "then": {}, "else": {}, "end": {}, "not": {},
+	"in": {}, "is": {}, "exists": {}, "like": {}, "cast": {}, "order": {},
+	"group": {}, "distinct": {}, "over": {}, "partition": {}, "window": {}, "returning": {},
+}
+
+var allowedSQLExpressionLiterals = map[string]struct{}{
+	"null": {}, "true": {}, "false": {},
+}
+
+var allowedSQLCastTypes = map[string]struct{}{
+	"text": {}, "varchar": {}, "char": {}, "character": {}, "int": {}, "integer": {},
+	"int2": {}, "int4": {}, "int8": {}, "smallint": {}, "bigint": {}, "numeric": {},
+	"decimal": {}, "real": {}, "float": {}, "float4": {}, "float8": {}, "double": {},
+	"boolean": {}, "bool": {}, "date": {}, "time": {}, "timestamp": {}, "timestamptz": {},
+	"uuid": {}, "json": {}, "jsonb": {}, "bytea": {}, "blob": {}, "inet": {},
+}
+
+func validateExpression(expr string) error {
+	return validateExpressionForMessage(expr, nil)
+}
+
+func isSQLExpressionValue(token sqlExpressionToken) bool {
+	return token.kind == sqlExprTokenIdentifier || token.kind == sqlExprTokenNumber || token.kind == sqlExprTokenString
+}
+
+func validateExpressionForMessage(expr string, msgDesc protoreflect.MessageDescriptor) error {
+	if expr == "*" {
+		return nil
+	}
+	tokens, err := tokenizeSQLExpression(expr)
+	if err != nil {
+		return err
+	}
+
+	exprEnd, err := stripSQLExpressionAlias(tokens)
+	if err != nil {
+		return err
+	}
+	if exprEnd == 0 {
+		return fmt.Errorf("expression empty")
+	}
+
+	parenDepth := 0
+	bracketDepth := 0
+	afterCast := false
+	for i := 0; i < exprEnd; i++ {
+		tok := tokens[i]
+		if tok.kind == sqlExprTokenSymbol {
+			switch tok.value {
+			case "(":
+				parenDepth++
+				if parenDepth > maxSQLExpressionDepth {
+					return fmt.Errorf("expression nesting exceeds %d levels", maxSQLExpressionDepth)
+				}
+			case ")":
+				parenDepth--
+				if parenDepth < 0 {
+					return fmt.Errorf("expression has unbalanced parentheses")
+				}
+			case "[":
+				bracketDepth++
+				if bracketDepth > maxSQLExpressionDepth {
+					return fmt.Errorf("expression nesting exceeds %d levels", maxSQLExpressionDepth)
+				}
+			case "]":
+				bracketDepth--
+				if bracketDepth < 0 {
+					return fmt.Errorf("expression has unbalanced brackets")
+				}
+			case "::":
+				afterCast = true
+			}
+			continue
+		}
+
+		if tok.kind != sqlExprTokenIdentifier {
+			continue
+		}
+
+		lowerName := strings.ToLower(tok.value)
+		if afterCast {
+			if _, ok := allowedSQLCastTypes[lowerName]; !ok {
+				return fmt.Errorf("expression uses unsupported cast type %q", tok.value)
+			}
+			afterCast = false
+			continue
+		}
+		isFunctionCall := i+1 < exprEnd && tokens[i+1].kind == sqlExprTokenSymbol && tokens[i+1].value == "("
+		if msgDesc != nil && !isFunctionCall && expressionMessageHasField(msgDesc, tok.value) {
+			continue
+		}
+		if _, blocked := blockedSQLExpressionKeywords[lowerName]; blocked {
+			return fmt.Errorf("expression contains dangerous keyword %q", tok.value)
+		}
+		if _, literal := allowedSQLExpressionLiterals[lowerName]; literal {
+			continue
+		}
+
+		if isFunctionCall {
+			if !IsSQLExpressionFunctionAllowed(lowerName) {
+				return fmt.Errorf("expression function %q is not in whitelist", tok.value)
+			}
+			continue
+		}
+
+		if msgDesc != nil && !expressionMessageHasField(msgDesc, tok.value) {
+			return fmt.Errorf("expression identifier %q is not a field of message %s", tok.value, msgDesc.FullName())
 		}
 	}
 
-	// Final balance checks
-	if parenBalance != 0 {
+	if afterCast {
+		return fmt.Errorf("expression cast operator has no type")
+	}
+	for i := 1; i < exprEnd; i++ {
+		previous, current := tokens[i-1], tokens[i]
+		if isSQLExpressionValue(previous) && isSQLExpressionValue(current) {
+			return fmt.Errorf("expression has adjacent values %q and %q", previous.value, current.value)
+		}
+	}
+	if parenDepth != 0 {
 		return fmt.Errorf("expression has unbalanced parentheses")
 	}
-	if bracketBalance != 0 {
+	if bracketDepth != 0 {
 		return fmt.Errorf("expression has unbalanced brackets")
 	}
-
 	return nil
 }
 
-func isDangerousKeywordRange(s string, start int, end int) bool {
-	switch end - start {
-	case 2:
-		return asciiEqualFoldRange(s, start, "or")
-	case 3:
-		return asciiEqualFoldRange(s, start, "and")
-	case 4:
-		return asciiEqualFoldRange(s, start, "from") ||
-			asciiEqualFoldRange(s, start, "join") ||
-			asciiEqualFoldRange(s, start, "drop") ||
-			asciiEqualFoldRange(s, start, "exec")
-	case 5:
-		return asciiEqualFoldRange(s, start, "union") ||
-			asciiEqualFoldRange(s, start, "alter") ||
-			asciiEqualFoldRange(s, start, "grant") ||
-			asciiEqualFoldRange(s, start, "sleep")
-	case 6:
-		return asciiEqualFoldRange(s, start, "select") ||
-			asciiEqualFoldRange(s, start, "update") ||
-			asciiEqualFoldRange(s, start, "delete") ||
-			asciiEqualFoldRange(s, start, "insert") ||
-			asciiEqualFoldRange(s, start, "revoke")
-	case 7:
-		return asciiEqualFoldRange(s, start, "execute") ||
-			asciiEqualFoldRange(s, start, "prepare") ||
-			asciiEqualFoldRange(s, start, "declare")
-	case 8:
-		return asciiEqualFoldRange(s, start, "truncate") ||
-			asciiEqualFoldRange(s, start, "pg_sleep")
-	case 9:
-		return asciiEqualFoldRange(s, start, "benchmark")
-	default:
-		return false
+func stripSQLExpressionAlias(tokens []sqlExpressionToken) (int, error) {
+	parenDepth := 0
+	bracketDepth := 0
+	for i, tok := range tokens {
+		if tok.kind == sqlExprTokenSymbol {
+			switch tok.value {
+			case "(":
+				parenDepth++
+			case ")":
+				parenDepth--
+			case "[":
+				bracketDepth++
+			case "]":
+				bracketDepth--
+			}
+			continue
+		}
+		if tok.kind != sqlExprTokenIdentifier || !strings.EqualFold(tok.value, "as") || parenDepth != 0 || bracketDepth != 0 {
+			continue
+		}
+		if i != len(tokens)-2 || tokens[i+1].kind != sqlExprTokenIdentifier {
+			return 0, fmt.Errorf("expression alias must appear at the end")
+		}
+		alias := tokens[i+1].value
+		if _, blocked := blockedSQLExpressionKeywords[strings.ToLower(alias)]; blocked {
+			return 0, fmt.Errorf("expression alias %q is a dangerous keyword", alias)
+		}
+		return i, nil
 	}
+	return len(tokens), nil
 }
 
-func asciiEqualFoldRange(s string, start int, lower string) bool {
-	for i := 0; i < len(lower); i++ {
-		c := s[start+i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != lower[i] {
-			return false
+func expressionMessageHasField(msgDesc protoreflect.MessageDescriptor, name string) bool {
+	fields := msgDesc.Fields()
+	for i := 0; i < fields.Len(); i++ {
+		fieldDesc := fields.Get(i)
+		if strings.EqualFold(name, string(fieldDesc.Name())) || strings.EqualFold(name, fieldDesc.TextName()) {
+			return true
 		}
 	}
-	return true
+	return false
 }

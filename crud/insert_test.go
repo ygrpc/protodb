@@ -56,6 +56,41 @@ func TestDbBuildSqlInsert_TruncatedNullableZeroFieldWritesNull(t *testing.T) {
 	}
 }
 
+func TestDbBuildSqlInsert_MapDefaultIsPassedAsSQLValue(t *testing.T) {
+	fieldOptions := &descriptorpb.FieldOptions{}
+	proto.SetExtension(fieldOptions, protodb.E_Pdb, &protodb.PDBField{DefaultValue: `{"k":"v"}`})
+	fdp := &descriptorpb.FileDescriptorProto{
+		Syntax:  proto.String("proto3"),
+		Name:    proto.String("crud_insert_map_default.proto"),
+		Package: proto.String("crudtest"),
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: proto.String("MapEntryMessage"),
+			NestedType: []*descriptorpb.DescriptorProto{{
+				Name:    proto.String("LabelsEntry"),
+				Options: &descriptorpb.MessageOptions{MapEntry: proto.Bool(true)},
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{Name: proto.String("key"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+					{Name: proto.String("value"), Number: proto.Int32(2), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+				},
+			}},
+			Field: []*descriptorpb.FieldDescriptorProto{{Name: proto.String("labels"), Number: proto.Int32(1), Label: descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(), Type: descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(), TypeName: proto.String(".crudtest.MapEntryMessage.LabelsEntry"), Options: fieldOptions}},
+		}},
+	}
+	fd, err := protodesc.NewFile(fdp, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc := fd.Messages().ByName("MapEntryMessage")
+	msg := dynamicpb.NewMessage(desc)
+	_, vals, err := dbBuildSqlInsert(msg, 0, "", "", desc, desc.Fields(), sqldb.Postgres, false)
+	if err != nil {
+		t.Fatalf("dbBuildSqlInsert: %v", err)
+	}
+	if len(vals) != 1 || vals[0] != `{"k":"v"}` {
+		t.Fatalf("map default SQL values = %#v", vals)
+	}
+}
+
 func TestDbBuildSqlInsert_TruncatedNotNullZeroAsNullFieldStillErrors(t *testing.T) {
 	msg := newInsertTestMessage(t, &protodb.PDBField{ZeroAsNull: true, NotNull: true})
 	desc := msg.ProtoReflect().Descriptor()

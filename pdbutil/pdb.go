@@ -3,6 +3,7 @@ package pdbutil
 import (
 	"database/sql"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/puzpuzpuz/xsync/v4"
@@ -122,10 +123,22 @@ func getMsgFieldInfos(msgFieldsDesc protoreflect.FieldDescriptors) []msgFieldInf
 
 func IsZeroValue(val interface{}) bool {
 	switch v := val.(type) {
+	case protoreflect.Map:
+		return v.Len() == 0
+	case protoreflect.List:
+		return v.Len() == 0
+	}
+	rv := reflect.ValueOf(val)
+	if rv.IsValid() && (rv.Kind() == reflect.Map || rv.Kind() == reflect.Slice) && rv.Len() == 0 {
+		return true
+	}
+	switch v := val.(type) {
 	case nil:
-		return false
+		return true
 	case string:
 		return len(v) == 0 || v == "0"
+	case []byte:
+		return len(v) == 0
 	case int:
 		return v == 0
 	case int8:

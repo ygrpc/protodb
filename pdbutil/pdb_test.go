@@ -386,3 +386,54 @@ func buildFieldMapTestMessage(tb testing.TB, fileName string, fieldName string) 
 func testStringPtr(s string) *string { return &s }
 
 func testInt32Ptr(i int32) *int32 { return &i }
+
+func TestIsZeroValueNilAndEmptyBytes(t *testing.T) {
+	if !IsZeroValue(nil) {
+		t.Fatal("nil should be zero")
+	}
+	if !IsZeroValue([]byte{}) {
+		t.Fatal("empty []byte should be zero")
+	}
+	if IsZeroValue([]byte{0}) {
+		t.Fatal("non-empty []byte should not be zero")
+	}
+}
+
+func TestSetFieldNilAndTypedPointerSafety(t *testing.T) {
+	if err := SetField(nil, "Value", int64(1)); err == nil {
+		t.Fatal("SetField(nil) should return an error")
+	}
+	type target struct {
+		Value   string
+		Timeout string
+	}
+	obj := &target{}
+	num := int64(123)
+	if err := SetField(obj, "Timeout", &num); err != nil {
+		t.Fatalf("SetField typed pointer: %v", err)
+	}
+	if obj.Timeout != "123" {
+		t.Fatalf("Timeout=%q, want numeric string without time-name heuristic", obj.Timeout)
+	}
+}
+
+func TestSetFieldRejectsIntegerOverflow(t *testing.T) {
+	type target struct {
+		Signed   int32
+		Unsigned uint32
+	}
+	obj := &target{}
+	if err := SetField(obj, "Signed", int64(1<<31)); err == nil {
+		t.Fatal("expected int32 overflow error")
+	}
+	if err := SetField(obj, "Unsigned", int64(-1)); err == nil {
+		t.Fatal("expected uint32 negative value error")
+	}
+	if err := SetField(obj, "Unsigned", uint64(1<<32)); err == nil {
+		t.Fatal("expected uint32 overflow error")
+	}
+	var nilInt64 *int64
+	if err := SetField(obj, "Signed", nilInt64); err != nil {
+		t.Fatalf("nil typed pointer should be treated as null: %v", err)
+	}
+}

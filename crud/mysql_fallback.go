@@ -3,6 +3,7 @@ package crud
 import (
 	"database/sql"
 	"fmt"
+	"math"
 
 	"github.com/ygrpc/protodb/pdbutil"
 	"github.com/ygrpc/protodb/sqldb"
@@ -50,12 +51,18 @@ func mysqlPopulateInsertPrimaryKey(msg proto.Message, msgDesc protoreflect.Messa
 	}
 	switch missingField.Kind() {
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
+		if lastInsertID < math.MinInt32 || lastInsertID > math.MaxInt32 {
+			return fmt.Errorf("mysql insert id %d overflows int32 primary key", lastInsertID)
+		}
 		pm.Set(missingField, protoreflect.ValueOfInt32(int32(lastInsertID)))
 	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
 		pm.Set(missingField, protoreflect.ValueOfInt64(lastInsertID))
 	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
 		if lastInsertID < 0 {
 			return fmt.Errorf("mysql insert returned negative id %d for unsigned primary key", lastInsertID)
+		}
+		if lastInsertID > math.MaxUint32 {
+			return fmt.Errorf("mysql insert id %d overflows uint32 primary key", lastInsertID)
 		}
 		pm.Set(missingField, protoreflect.ValueOfUint32(uint32(lastInsertID)))
 	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
@@ -91,4 +98,11 @@ func isZeroPrimaryKeyValue(val protoreflect.Value, field protoreflect.FieldDescr
 	default:
 		return !val.IsValid()
 	}
+}
+func mysqlCloneMessageWithInsertPrimaryKey(msg proto.Message, msgDesc protoreflect.MessageDescriptor, msgFieldDescs protoreflect.FieldDescriptors, result sql.Result) (proto.Message, error) {
+	clonedMsg := proto.Clone(msg)
+	if err := mysqlPopulateInsertPrimaryKey(clonedMsg, msgDesc, msgFieldDescs, result); err != nil {
+		return nil, err
+	}
+	return clonedMsg, nil
 }

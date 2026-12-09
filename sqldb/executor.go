@@ -68,6 +68,7 @@ type DB interface {
 type DBWithDialect struct {
 	Executor DB
 	Dialect  TDBDialect
+	RootDB   *sql.DB
 }
 
 // NewDBWithDialect creates a new DBWithDialect from a *sql.DB.
@@ -77,6 +78,7 @@ func NewDBWithDialect(db *sql.DB) *DBWithDialect {
 	return &DBWithDialect{
 		Executor: db,
 		Dialect:  dialect,
+		RootDB:   db,
 	}
 }
 
@@ -87,6 +89,7 @@ func NewTxWithDialect(tx *sql.Tx, db *sql.DB) *DBWithDialect {
 	return &DBWithDialect{
 		Executor: tx,
 		Dialect:  dialect,
+		RootDB:   db,
 	}
 }
 

@@ -1,8 +1,55 @@
 package crud
 
 import (
+	"strings"
 	"testing"
+
+	"github.com/ygrpc/protodb"
 )
+
+func TestSQLExpressionWhitelistAndLexicalSafety(t *testing.T) {
+	msgDesc := (&protodb.TableQueryReq{}).ProtoReflect().Descriptor()
+	for _, expression := range []string{
+		"TableName + 1e6",
+		"lower(TableName)",
+		"coalesce(TableName, 'x')",
+	} {
+		if err := validateExpressionForMessage(expression, msgDesc); err != nil {
+			t.Errorf("expected %q to be allowed: %v", expression, err)
+		}
+	}
+	for _, expression := range []string{
+		"'unterminated",
+		"'a\\\\b'",
+		"pg_read_file('/etc/passwd')",
+		"current_setting('x')",
+		"version()",
+		"randomblob(1000000000)",
+		"repeat('a', 100000000)",
+		"schema.lower(TableName)",
+		"TableName LIMIT 1",
+	} {
+		if err := validateExpressionForMessage(expression, msgDesc); err == nil {
+			t.Errorf("expected %q to be rejected", expression)
+		}
+	}
+	if err := RegisterSQLExpressionFunction("custom_safe_fn"); err != nil {
+		t.Fatalf("register function: %v", err)
+	}
+	defer UnregisterSQLExpressionFunction("custom_safe_fn")
+	if err := validateExpressionForMessage("custom_safe_fn(TableName)", msgDesc); err != nil {
+		t.Fatalf("registered function should be allowed: %v", err)
+	}
+	if !UnregisterSQLExpressionFunction("custom_safe_fn") {
+		t.Fatal("expected registered function to be removed")
+	}
+	if err := validateExpressionForMessage("custom_safe_fn(TableName)", msgDesc); err == nil {
+		t.Fatal("unregistered function should be rejected")
+	}
+	if strings.TrimSpace(strings.Join(AllowedSQLExpressionFunctions(), ",")) == "" {
+		t.Fatal("default SQL expression functions should be listed")
+	}
+}
 
 func TestCheckSQLColumnsIsNoInjection(t *testing.T) {
 	tests := []struct {
@@ -15,7 +62,7 @@ func TestCheckSQLColumnsIsNoInjection(t *testing.T) {
 		{"valid_snake", "user_name", false},
 		{"valid_mixed", "UserName", false},
 		{"valid_star", "*", false},
-		{"valid_dot", "table.column", false},
+		{"invalid_dot", "table.column", true},
 
 		// Valid Expressions
 		{"valid_func", "count(id)", false},

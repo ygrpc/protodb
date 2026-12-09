@@ -181,6 +181,10 @@ func dbBuildSqlUpdate(msgobj proto.Message, msgLastFieldNo int32, dbschema strin
 		sqlVals = append(sqlVals, val)
 	}
 
+	if len(valFieldNames) == 0 {
+		return "", nil, fmt.Errorf("no field need update")
+	}
+
 	returningUpdated := returnUpdated && mysqlSupportsReturning(dbdialect)
 
 	sb := strings.Builder{}
@@ -334,7 +338,7 @@ func dbUpdateReturnOldAndNew(db sqldb.DB, msg proto.Message, msgLastFieldNo int3
 
 	err = dbScan2ProtoMsgPairForDB(db, rows, oldMsg, newMsg, nil, msgFieldsMap)
 
-	return oldMsg, newMsg, nil
+	return oldMsg, newMsg, err
 }
 
 // dbBuildSqlUpdateOldAndNew build sql update statement and return old and new row
@@ -431,14 +435,19 @@ func dbBuildSqlUpdateOldAndNew(msgobj proto.Message, msgLastFieldNo int32, dbsch
 
 		isValZero := pdbutil.IsZeroValue(val)
 		_, hasDefaultValue := fieldPdb.HasDefaultValue()
+		hasSetDefaultValue := false
 		if !fieldPdb.IsNotNull() && (fieldPdb.IsReference() || fieldPdb.IsZeroAsNull()) && isValZero {
 			val = pdbutil.NullValue
+			hasSetDefaultValue = true
 		} else if isValZero && hasDefaultValue {
 			val = fieldPdb.DefaultValue2SQLArgs()
+			hasSetDefaultValue = true
 		}
-		val, err = EncodeSQLArg(field, dbdialect, val)
-		if err != nil {
-			return "", nil, fmt.Errorf("encode sql arg msg:%s field:%s err: %w", msgDesc.Name(), fieldName, err)
+		if !hasSetDefaultValue {
+			val, err = EncodeSQLArg(field, dbdialect, val)
+			if err != nil {
+				return "", nil, fmt.Errorf("encode sql arg msg:%s field:%s err: %w", msgDesc.Name(), fieldName, err)
+			}
 		}
 		sqlVals = append(sqlVals, val)
 

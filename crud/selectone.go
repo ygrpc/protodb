@@ -79,6 +79,12 @@ func dbBuildSqlSelectOne(msg proto.Message, keyColumns []string, resultColumns [
 	msgFieldDescs protoreflect.FieldDescriptors,
 	dbdialect sqldb.TDBDialect, limitPkUk bool) (sqlStr string, sqlVals []interface{}, err error) {
 
+	for _, resultColumn := range resultColumns {
+		if err := validateExpressionForMessage(resultColumn, msgDesc); err != nil {
+			return "", nil, fmt.Errorf("check result column %s err: %w", resultColumn, err)
+		}
+	}
+
 	sb := strings.Builder{}
 	sb.WriteString(protosql.SQL_SELECT)
 
@@ -108,20 +114,15 @@ func dbBuildSqlSelectOne(msg proto.Message, keyColumns []string, resultColumns [
 	} else {
 		if limitPkUk {
 			primaryOrUniqueKeyFieldNames := pdbutil.GetPrimaryKeyOrUniqueFieldDescs(msgDesc, msgFieldDescs, false)
-			for _, fieldName := range keyColumns {
-				constraint, ok := primaryOrUniqueKeyFieldNames[strings.ToLower(fieldName)]
-				if !ok {
-					return "", nil, fmt.Errorf("column %s:%s is not primary or unique key", tableName, fieldName)
+			matchedConstraint := false
+			for _, constraint := range primaryOrUniqueKeyFieldNames {
+				if keyColumnsMatchConstraint(keyColumns, constraint) {
+					matchedConstraint = true
+					break
 				}
-				if len(keyColumns) != len(constraint.Fields) {
-					gotColumns := strings.Join(keyColumns, ",")
-					needCoumns := ""
-					for fieldName := range constraint.Fields {
-						needCoumns += fieldName + ","
-					}
-					return "", nil, fmt.Errorf("not equal columns for %s, need [%s], got [%s]", constraint.PrimaryOrUniqueName, needCoumns, gotColumns)
-				}
-
+			}
+			if !matchedConstraint {
+				return "", nil, fmt.Errorf("columns [%s] do not exactly match any primary or unique key of table %s", strings.Join(keyColumns, ","), tableName)
 			}
 		}
 	}
@@ -148,7 +149,7 @@ func dbBuildSqlSelectOne(msg proto.Message, keyColumns []string, resultColumns [
 			sqlParaNo++
 		}
 
-		fieldDesc := msgDesc.Fields().ByName(protoreflect.Name(fieldName))
+		fieldDesc := findFieldDescByNameFold(msgDesc, fieldName)
 		var val any
 		if fieldDesc == nil {
 			val, err = pdbutil.GetField(msg, fieldName)
@@ -166,4 +167,39 @@ func dbBuildSqlSelectOne(msg proto.Message, keyColumns []string, resultColumns [
 	sqlStr = sb.String()
 
 	return sqlStr, sqlVals, nil
+}
+
+func keyColumnsMatchConstraint(keyColumns []string, constraint *pdbutil.TuniqueConstraints) bool {
+	if constraint == nil || len(keyColumns) != len(constraint.Fields) {
+		return false
+	}
+
+	keyColumnSet := make(map[string]struct{}, len(keyColumns))
+	for _, fieldName := range keyColumns {
+		keyColumnSet[strings.ToLower(fieldName)] = struct{}{}
+	}
+	if len(keyColumnSet) != len(keyColumns) {
+		return false
+	}
+
+	for fieldName := range constraint.Fields {
+		if _, ok := keyColumnSet[strings.ToLower(fieldName)]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func findFieldDescByNameFold(msgDesc protoreflect.MessageDescriptor, fieldName string) protoreflect.FieldDescriptor {
+	fields := msgDesc.Fields()
+	if fieldDesc := fields.ByName(protoreflect.Name(fieldName)); fieldDesc != nil {
+		return fieldDesc
+	}
+	for i := 0; i < fields.Len(); i++ {
+		fieldDesc := fields.Get(i)
+		if strings.EqualFold(fieldName, string(fieldDesc.Name())) || strings.EqualFold(fieldName, fieldDesc.TextName()) {
+			return fieldDesc
+		}
+	}
+	return nil
 }

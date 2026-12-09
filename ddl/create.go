@@ -186,6 +186,7 @@ func dbCreateSQL(db *sql.DB, msg proto.Message, dbschema string, tableName strin
 	sqlStr += dbtableName
 	sqlStr += protosql.SQL_LEFT_PARENTHESES
 	sqlStr += "\n"
+	columnCount := 0
 
 	for i := 0; i < msgFieldDescs.Len(); i++ {
 		fieldDesc := msgFieldDescs.Get(i)
@@ -205,6 +206,7 @@ func dbCreateSQL(db *sql.DB, msg proto.Message, dbschema string, tableName strin
 			}
 		}
 
+		columnCount++
 		sqlStr += fieldname + " "
 		sqlTypeStr := getSqlTypeStr(fieldMsg, fieldPdb, dbdialect)
 		sqlStr += sqlTypeStr
@@ -289,27 +291,30 @@ func dbCreateSQL(db *sql.DB, msg proto.Message, dbschema string, tableName strin
 	}
 
 	// remove last comma
-	commaPos := len(sqlStr) - 1
-	for {
-		// if is space \r \n tab
-		if sqlStr[commaPos] == ' ' || sqlStr[commaPos] == '\r' || sqlStr[commaPos] == '\n' || sqlStr[commaPos] == '\t' {
-			commaPos--
-			continue
-		}
-		if sqlStr[commaPos] == ',' {
-			sqlStr = sqlStr[:commaPos]
+	if columnCount > 0 {
+		commaPos := len(sqlStr) - 1
+		for commaPos >= 0 {
+			// if is space \r \n tab
+			if sqlStr[commaPos] == ' ' || sqlStr[commaPos] == '\r' || sqlStr[commaPos] == '\n' || sqlStr[commaPos] == '\t' {
+				commaPos--
+				continue
+			}
+			if sqlStr[commaPos] == ',' {
+				sqlStr = sqlStr[:commaPos]
+			}
 			break
 		}
-		break
 	}
 
 	// primary keys
-	sqlStr += protosql.SQL_COMMA + protosql.SQL_PRIMARYKEY + protosql.SQL_LEFT_PARENTHESES
-	for _, protofield := range primarykeys {
-		fieldname := string(protofield.Name())
-		sqlStr += fieldname + ","
+	if len(primarykeys) > 0 {
+		sqlStr += protosql.SQL_COMMA + protosql.SQL_PRIMARYKEY + protosql.SQL_LEFT_PARENTHESES
+		for _, protofield := range primarykeys {
+			fieldname := string(protofield.Name())
+			sqlStr += fieldname + ","
+		}
+		sqlStr = sqlStr[:len(sqlStr)-1] + protosql.SQL_RIGHT_PARENTHESES
 	}
-	sqlStr = sqlStr[:len(sqlStr)-1] + protosql.SQL_RIGHT_PARENTHESES
 
 	for _, s := range pdbm.SQLAppend {
 		sqlStr += s + "\n"
@@ -544,6 +549,8 @@ func IsPostgresqlTableExists(db *sql.DB, dbschema, tableName string) (bool, erro
 }
 
 func getPostgresqlIndex(db *sql.DB, schemaName string, idxName string) (indexColumns map[string]struct{}, err error) {
+	schemaName = strings.ToLower(schemaName)
+	idxName = strings.ToLower(idxName)
 	query := "select indexdef from pg_indexes where schemaname=$1 and indexname=$2 limit 1;"
 	var indexdef string
 	indexColumns = make(map[string]struct{}, 0)
@@ -596,7 +603,7 @@ func dbMigrateTablePostgres(migrateItem *TDbTableInitSql, db *sql.DB, msg proto.
 
 	if !exists {
 		// Table doesn't exist, create it
-		createSQLItem, err := dbCreateSQL(db, msg, dbschema, tableName, msgDesc, msgFieldDescs, true, withComment, builtInitSqlMap)
+		createSQLItem, err := dbCreateSQL(db, msg, dbschema, tableName, msgDesc, msgFieldDescs, checkRefference, withComment, builtInitSqlMap)
 
 		if err != nil {
 			return nil, err
@@ -778,24 +785,33 @@ func dbMigrateTablePostgres(migrateItem *TDbTableInitSql, db *sql.DB, msg proto.
 }
 
 func isSqlInitItemExist(item *TDbTableInitSql, tableName string, existTableMap map[string]*TDbTableInitSql) bool {
-	if existTableMap == nil {
-		existTableMap = make(map[string]*TDbTableInitSql)
-	}
+	return isSqlInitItemExistVisited(item, tableName, existTableMap, make(map[string]struct{}))
+}
 
+func isSqlInitItemExistVisited(item *TDbTableInitSql, tableName string, existTableMap map[string]*TDbTableInitSql, visited map[string]struct{}) bool {
+	if item == nil {
+		return false
+	}
 	if tableName == item.TableName {
 		return true
 	}
 	if _, ok := existTableMap[tableName]; ok {
 		return true
 	}
+	if _, ok := visited[item.TableName]; ok {
+		return false
+	}
+	visited[item.TableName] = struct{}{}
 
-	for _, initSql := range item.DepTableSqlItemMap {
-		if isSqlInitItemExist(initSql, tableName, existTableMap) {
+	for depName, initSql := range item.DepTableSqlItemMap {
+		if depName == tableName {
+			return true
+		}
+		if isSqlInitItemExistVisited(initSql, tableName, existTableMap, visited) {
 			return true
 		}
 	}
 
-	existTableMap[tableName] = item
 	return false
 }
 
@@ -811,14 +827,15 @@ func dbMigrateTableMysql(migrateItem *TDbTableInitSql, db *sql.DB, msg proto.Mes
 
 	migrateItem.TableExists = exists
 	if !exists {
-		createSQLItem, err := dbCreateSQL(db, msg, dbschema, tableName, msgDesc, msgFieldDescs, true, withComment, builtInitSqlMap)
+		createSQLItem, err := dbCreateSQL(db, msg, dbschema, tableName, msgDesc, msgFieldDescs, checkRefference, withComment, builtInitSqlMap)
 		if err != nil {
 			return nil, err
 		}
 		return createSQLItem, nil
 	}
 
-	rows, err := db.Query("SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?", dbtableName)
+	mysqlSchema, mysqlTableName := splitMysqlQualifiedTableName(dbtableName)
+	rows, err := db.Query("SELECT column_name FROM information_schema.columns WHERE table_schema = COALESCE(NULLIF(?,''), DATABASE()) AND table_name = ?", mysqlSchema, mysqlTableName)
 	if err != nil {
 		return nil, fmt.Errorf("error getting table columns: %w", err)
 	}
@@ -957,18 +974,28 @@ func dbMigrateTableMysql(migrateItem *TDbTableInitSql, db *sql.DB, msg proto.Mes
 	return migrateItem, nil
 }
 
-// IsMysqlTableExists checks if a table exists in the current database.
+// IsMysqlTableExists checks if a table exists. tableName may be schema-qualified as schema.table.
 func IsMysqlTableExists(db *sql.DB, tableName string) (bool, error) {
 	var exists bool
-	err := db.QueryRow("SELECT EXISTS (SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?)", tableName).Scan(&exists)
+	schemaName, plainTableName := splitMysqlQualifiedTableName(tableName)
+	err := db.QueryRow("SELECT EXISTS (SELECT table_name FROM information_schema.tables WHERE table_schema = COALESCE(NULLIF(?,''), DATABASE()) AND table_name = ?)", schemaName, plainTableName).Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("error checking table existence: %w", err)
 	}
 	return exists, nil
 }
 
+func splitMysqlQualifiedTableName(tableName string) (schemaName string, plainTableName string) {
+	schemaName, plainTableName, found := strings.Cut(tableName, ".")
+	if !found {
+		return "", tableName
+	}
+	return schemaName, plainTableName
+}
+
 func getMysqlIndex(db *sql.DB, tableName string, idxName string) (indexColumns map[string]struct{}, err error) {
-	rows, err := db.Query("SELECT column_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ? ORDER BY seq_in_index", tableName, idxName)
+	schemaName, plainTableName := splitMysqlQualifiedTableName(tableName)
+	rows, err := db.Query("SELECT column_name FROM information_schema.statistics WHERE table_schema = COALESCE(NULLIF(?,''), DATABASE()) AND table_name = ? AND index_name = ? ORDER BY seq_in_index", schemaName, plainTableName, idxName)
 	if err != nil {
 		return nil, err
 	}
@@ -1039,7 +1066,7 @@ func dbMigrateTableSQLite(migrateItem *TDbTableInitSql, db *sql.DB, msg proto.Me
 
 	if !exists {
 		// Table doesn't exist, create it
-		createSQLItem, err := dbCreateSQL(db, msg, dbschema, tableName, msgDesc, msgFieldDescs, true, withComment, builtInitSqlMap)
+		createSQLItem, err := dbCreateSQL(db, msg, dbschema, tableName, msgDesc, msgFieldDescs, checkRefference, withComment, builtInitSqlMap)
 
 		if err != nil {
 			return nil, err
@@ -1203,6 +1230,9 @@ func dbMigrateTableSQLite(migrateItem *TDbTableInitSql, db *sql.DB, msg proto.Me
 				migrateUniqueKeySql += createUniqueKeySql
 			}
 		}
+	}
+	if len(migrateUniqueKeySql) > 0 {
+		migrateItem.SqlStr = append(migrateItem.SqlStr, migrateUniqueKeySql)
 	}
 
 	pdbm, found := pdbutil.GetPDBM(msgDesc)

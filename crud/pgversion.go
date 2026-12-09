@@ -3,11 +3,9 @@ package crud
 import (
 	"database/sql"
 	"errors"
-	"strings"
-	"unsafe"
-
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/ygrpc/protodb/sqldb"
+	"strings"
 )
 
 type TpgVersion struct {
@@ -18,7 +16,7 @@ type TpgVersion struct {
 var emptyPgVersion = TpgVersion{}
 var errPgVersionNotFound = errors.New("pg version not found")
 
-var pgversionMap = xsync.NewMap[unsafe.Pointer, TpgVersion]()
+var pgversionMap = xsync.NewMap[*sql.DB, TpgVersion]()
 
 // GetPgVersion gets the PostgreSQL version from cache or database.
 // db can be *sql.DB, *sql.Tx or sqldb.DB for transaction support.
@@ -26,13 +24,16 @@ var pgversionMap = xsync.NewMap[unsafe.Pointer, TpgVersion]()
 // the result is cached. For *sql.Tx, the result is not cached.
 func GetPgVersion(db sqldb.DB) (version TpgVersion, err error) {
 	// Try to get cache key from underlying *sql.DB
-	var cacheKey unsafe.Pointer
+	var cacheKey *sql.DB
 	switch d := db.(type) {
 	case *sql.DB:
-		cacheKey = unsafe.Pointer(d)
+		cacheKey = d
 	case *sqldb.DBWithDialect:
-		if innerDB, ok := d.Executor.(*sql.DB); ok {
-			cacheKey = unsafe.Pointer(innerDB)
+		cacheKey = d.RootDB
+		if cacheKey == nil {
+			if innerDB, ok := d.Executor.(*sql.DB); ok {
+				cacheKey = innerDB
+			}
 		}
 	}
 
@@ -43,8 +44,31 @@ func GetPgVersion(db sqldb.DB) (version TpgVersion, err error) {
 		}
 	}
 
-	// Query the database for version
-	pgversion, err := SearchPgVersionInDB(db)
+	// A transaction without a root pool cannot safely probe its own server version.
+	// Use the conservative legacy SQL path rather than risk poisoning the transaction.
+	isTransactionWithoutRootDB := false
+	switch wrapped := db.(type) {
+	case *sql.Tx:
+		isTransactionWithoutRootDB = true
+	case *sqldb.DBWithDialect:
+		_, isTx := wrapped.Executor.(*sql.Tx)
+		isTransactionWithoutRootDB = isTx && cacheKey == nil
+	}
+	if isTransactionWithoutRootDB {
+		return emptyPgVersion, nil
+	}
+
+	// Query the database for version. Transaction wrappers prefer the root pool:
+	// probing inside a failed PostgreSQL transaction would poison that transaction.
+	queryDB := db
+	if cacheKey != nil {
+		if wrapped, ok := db.(*sqldb.DBWithDialect); ok {
+			if _, isTx := wrapped.Executor.(*sql.Tx); isTx {
+				queryDB = cacheKey
+			}
+		}
+	}
+	pgversion, err := SearchPgVersionInDB(queryDB)
 	if err != nil {
 		return emptyPgVersion, err
 	}

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"reflect"
 	"runtime/debug"
+	"sync/atomic"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/ygrpc/protodb"
@@ -17,11 +18,16 @@ import (
 // original executor kept for API compatibility and may be transaction-bound.
 type TfnCrudBroadcastHandler func(meta http.Header, db sqldb.DB, req *protodb.CrudReq, reqMsg proto.Message, respMsg proto.Message)
 
+type crudBroadcastRegistration struct {
+	id uint64
+	fn TfnCrudBroadcastHandler
+}
+
 type TcrudBroadcaster struct {
-	// msgName => fns
-	fnCrudBroadcastMap *xsync.Map[string, []TfnCrudBroadcastHandler]
-	// crudCode => {msgName => fns}
-	fnCrudBroadcastByCodeMap *xsync.Map[protodb.CrudReqCode, *xsync.Map[string, []TfnCrudBroadcastHandler]]
+	// msgName => registrations
+	fnCrudBroadcastMap *xsync.Map[string, []crudBroadcastRegistration]
+	// crudCode => {msgName => registrations}
+	fnCrudBroadcastByCodeMap *xsync.Map[protodb.CrudReqCode, *xsync.Map[string, []crudBroadcastRegistration]]
 }
 
 type crudBroadcastEvent struct {
@@ -35,70 +41,121 @@ type crudBroadcastEvent struct {
 }
 
 var GlobalCrudBroadcaster *TcrudBroadcaster = &TcrudBroadcaster{
-	fnCrudBroadcastMap:       xsync.NewMap[string, []TfnCrudBroadcastHandler](),
-	fnCrudBroadcastByCodeMap: xsync.NewMap[protodb.CrudReqCode, *xsync.Map[string, []TfnCrudBroadcastHandler]](),
+	fnCrudBroadcastMap:       xsync.NewMap[string, []crudBroadcastRegistration](),
+	fnCrudBroadcastByCodeMap: xsync.NewMap[protodb.CrudReqCode, *xsync.Map[string, []crudBroadcastRegistration]](),
 }
 
+var nextCrudBroadcastRegistrationID atomic.Uint64
+
 // RegisterBroadcastByCode registers a handler for one table and CRUD code.
-func (this *TcrudBroadcaster) RegisterBroadcastByCode(msgName string, crudCode protodb.CrudReqCode, fnCrudBroadcastHandler TfnCrudBroadcastHandler) {
-	msgFnMaps, ok := this.fnCrudBroadcastByCodeMap.Load(crudCode)
-	if !ok {
-		msgFnMaps = xsync.NewMap[string, []TfnCrudBroadcastHandler]()
-		this.fnCrudBroadcastByCodeMap.Store(crudCode, msgFnMaps)
+// 返回的取消函数按注册 ID 精确注销，可安全区分同一代码位置创建的不同闭包。
+func (this *TcrudBroadcaster) RegisterBroadcastByCode(msgName string, crudCode protodb.CrudReqCode, fnCrudBroadcastHandler TfnCrudBroadcastHandler) func() {
+	if fnCrudBroadcastHandler == nil {
+		return func() {}
 	}
 
-	fns, ok := msgFnMaps.Load(msgName)
-	if !ok {
-		fns := []TfnCrudBroadcastHandler{fnCrudBroadcastHandler}
-		msgFnMaps.Store(msgName, fns)
-		return
+	msgFnMaps, _ := this.fnCrudBroadcastByCodeMap.LoadOrStore(crudCode, xsync.NewMap[string, []crudBroadcastRegistration]())
+	registration := crudBroadcastRegistration{
+		id: nextCrudBroadcastRegistrationID.Add(1),
+		fn: fnCrudBroadcastHandler,
 	}
+	msgFnMaps.Compute(msgName, func(oldValue []crudBroadcastRegistration, loaded bool) ([]crudBroadcastRegistration, xsync.ComputeOp) {
+		return appendCrudBroadcastRegistration(oldValue, registration), xsync.UpdateOp
+	})
 
-	msgFnMaps.Store(msgName, appendCrudBroadcastHandler(fns, fnCrudBroadcastHandler))
+	return func() {
+		this.unregisterBroadcastByCodeID(msgName, crudCode, registration.id)
+	}
 }
 
 // UnregisterBroadcastByCode removes one handler registered for a table and CRUD code.
+// Deprecated: use the cancel function returned by RegisterBroadcastByCode for exact removal.
+// Function-pointer comparison cannot distinguish distinct closures created at the same code site.
 func (this *TcrudBroadcaster) UnregisterBroadcastByCode(msgName string, crudCode protodb.CrudReqCode, fnCrudBroadcastHandler TfnCrudBroadcastHandler) {
 	msgFnMaps, ok := this.fnCrudBroadcastByCodeMap.Load(crudCode)
 	if !ok {
 		return
 	}
-	fns, ok := msgFnMaps.Load(msgName)
+	msgFnMaps.Compute(msgName, func(oldValue []crudBroadcastRegistration, loaded bool) ([]crudBroadcastRegistration, xsync.ComputeOp) {
+		if !loaded {
+			return oldValue, xsync.CancelOp
+		}
+		for i, registration := range oldValue {
+			if sameCrudBroadcastHandler(registration.fn, fnCrudBroadcastHandler) {
+				return deleteCrudBroadcastRegistration(oldValue, i)
+			}
+		}
+		return oldValue, xsync.CancelOp
+	})
+}
+
+func (this *TcrudBroadcaster) unregisterBroadcastByCodeID(msgName string, crudCode protodb.CrudReqCode, id uint64) {
+	msgFnMaps, ok := this.fnCrudBroadcastByCodeMap.Load(crudCode)
 	if !ok {
 		return
 	}
-	for i, fn := range fns {
-		if sameCrudBroadcastHandler(fn, fnCrudBroadcastHandler) {
-			msgFnMaps.Store(msgName, removeCrudBroadcastHandler(fns, i))
-			return
+	msgFnMaps.Compute(msgName, func(oldValue []crudBroadcastRegistration, loaded bool) ([]crudBroadcastRegistration, xsync.ComputeOp) {
+		if !loaded {
+			return oldValue, xsync.CancelOp
 		}
-	}
+		for i, registration := range oldValue {
+			if registration.id == id {
+				return deleteCrudBroadcastRegistration(oldValue, i)
+			}
+		}
+		return oldValue, xsync.CancelOp
+	})
 }
 
 // RegisterBroadcast registers a handler for all CRUD codes on one table.
-func (this *TcrudBroadcaster) RegisterBroadcast(msgName string, fnCrudBroadcastHandler TfnCrudBroadcastHandler) {
-	fns, ok := this.fnCrudBroadcastMap.Load(msgName)
-	if !ok {
-		fns := []TfnCrudBroadcastHandler{fnCrudBroadcastHandler}
-		this.fnCrudBroadcastMap.Store(msgName, fns)
-		return
+// 返回的取消函数按注册 ID 精确注销，可安全区分同一代码位置创建的不同闭包。
+func (this *TcrudBroadcaster) RegisterBroadcast(msgName string, fnCrudBroadcastHandler TfnCrudBroadcastHandler) func() {
+	if fnCrudBroadcastHandler == nil {
+		return func() {}
 	}
 
-	this.fnCrudBroadcastMap.Store(msgName, appendCrudBroadcastHandler(fns, fnCrudBroadcastHandler))
+	registration := crudBroadcastRegistration{
+		id: nextCrudBroadcastRegistrationID.Add(1),
+		fn: fnCrudBroadcastHandler,
+	}
+	this.fnCrudBroadcastMap.Compute(msgName, func(oldValue []crudBroadcastRegistration, loaded bool) ([]crudBroadcastRegistration, xsync.ComputeOp) {
+		return appendCrudBroadcastRegistration(oldValue, registration), xsync.UpdateOp
+	})
+
+	return func() {
+		this.unregisterBroadcastID(msgName, registration.id)
+	}
 }
 
 // UnregisterBroadcast removes one handler registered for all CRUD codes on a table.
+// Deprecated: use the cancel function returned by RegisterBroadcast for exact removal.
+// Function-pointer comparison cannot distinguish distinct closures created at the same code site.
 func (this *TcrudBroadcaster) UnregisterBroadcast(msgName string, fnCrudBroadcastHandler TfnCrudBroadcastHandler) {
-	fns, ok := this.fnCrudBroadcastMap.Load(msgName)
-	if !ok {
-		return
-	}
-	for i, fn := range fns {
-		if sameCrudBroadcastHandler(fn, fnCrudBroadcastHandler) {
-			this.fnCrudBroadcastMap.Store(msgName, removeCrudBroadcastHandler(fns, i))
-			return
+	this.fnCrudBroadcastMap.Compute(msgName, func(oldValue []crudBroadcastRegistration, loaded bool) ([]crudBroadcastRegistration, xsync.ComputeOp) {
+		if !loaded {
+			return oldValue, xsync.CancelOp
 		}
-	}
+		for i, registration := range oldValue {
+			if sameCrudBroadcastHandler(registration.fn, fnCrudBroadcastHandler) {
+				return deleteCrudBroadcastRegistration(oldValue, i)
+			}
+		}
+		return oldValue, xsync.CancelOp
+	})
+}
+
+func (this *TcrudBroadcaster) unregisterBroadcastID(msgName string, id uint64) {
+	this.fnCrudBroadcastMap.Compute(msgName, func(oldValue []crudBroadcastRegistration, loaded bool) ([]crudBroadcastRegistration, xsync.ComputeOp) {
+		if !loaded {
+			return oldValue, xsync.CancelOp
+		}
+		for i, registration := range oldValue {
+			if registration.id == id {
+				return deleteCrudBroadcastRegistration(oldValue, i)
+			}
+		}
+		return oldValue, xsync.CancelOp
+	})
 }
 
 // Broadcast runs matching handlers synchronously and isolates handler panics.
@@ -138,18 +195,23 @@ func (this *TcrudBroadcaster) crudBroadcastHandlers(req *protodb.CrudReq) []TfnC
 	}
 
 	fns := make([]TfnCrudBroadcastHandler, 0)
-	if msgFns, ok := this.fnCrudBroadcastMap.Load(req.TableName); ok {
-		fns = append(fns, msgFns...)
+	if registrations, ok := this.fnCrudBroadcastMap.Load(req.TableName); ok {
+		for _, registration := range registrations {
+			fns = append(fns, registration.fn)
+		}
 	}
 	msgMaps, ok := this.fnCrudBroadcastByCodeMap.Load(req.Code)
 	if !ok {
 		return fns
 	}
-	msgFns, ok := msgMaps.Load(req.TableName)
+	registrations, ok := msgMaps.Load(req.TableName)
 	if !ok {
 		return fns
 	}
-	return append(fns, msgFns...)
+	for _, registration := range registrations {
+		fns = append(fns, registration.fn)
+	}
+	return fns
 }
 
 // broadcastCrudReq invokes handlers one by one so one panic cannot stop later handlers.
@@ -208,20 +270,21 @@ func cloneProtoMessage(msg proto.Message) proto.Message {
 	return proto.Clone(msg)
 }
 
-// appendCrudBroadcastHandler returns a new slice to keep published handler lists immutable.
-func appendCrudBroadcastHandler(fns []TfnCrudBroadcastHandler, fn TfnCrudBroadcastHandler) []TfnCrudBroadcastHandler {
-	next := make([]TfnCrudBroadcastHandler, 0, len(fns)+1)
-	next = append(next, fns...)
-	next = append(next, fn)
+func appendCrudBroadcastRegistration(registrations []crudBroadcastRegistration, registration crudBroadcastRegistration) []crudBroadcastRegistration {
+	next := make([]crudBroadcastRegistration, 0, len(registrations)+1)
+	next = append(next, registrations...)
+	next = append(next, registration)
 	return next
 }
 
-// removeCrudBroadcastHandler returns a new slice to avoid mutating readers' snapshots.
-func removeCrudBroadcastHandler(fns []TfnCrudBroadcastHandler, idx int) []TfnCrudBroadcastHandler {
-	next := make([]TfnCrudBroadcastHandler, 0, len(fns)-1)
-	next = append(next, fns[:idx]...)
-	next = append(next, fns[idx+1:]...)
-	return next
+func deleteCrudBroadcastRegistration(registrations []crudBroadcastRegistration, idx int) ([]crudBroadcastRegistration, xsync.ComputeOp) {
+	next := make([]crudBroadcastRegistration, 0, len(registrations)-1)
+	next = append(next, registrations[:idx]...)
+	next = append(next, registrations[idx+1:]...)
+	if len(next) == 0 {
+		return nil, xsync.DeleteOp
+	}
+	return next, xsync.UpdateOp
 }
 
 // sameCrudBroadcastHandler compares function identity because functions are not comparable.

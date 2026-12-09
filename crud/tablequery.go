@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -209,6 +210,15 @@ func TableQueryBuildSql(db sqldb.DB, msgDesc protoreflect.MessageDescriptor, tab
 	if tableQueryReq.Limit > 0 {
 		sb.WriteString(protosql.SQL_LIMIT)
 		sb.WriteString(strconv.FormatInt(int64(tableQueryReq.Limit), 10))
+	} else if tableQueryReq.Offset > 0 {
+		switch dbdialect {
+		case sqldb.Mysql:
+			sb.WriteString(protosql.SQL_LIMIT)
+			sb.WriteString("18446744073709551615")
+		case sqldb.SQLite:
+			sb.WriteString(protosql.SQL_LIMIT)
+			sb.WriteString("-1")
+		}
 	}
 
 	if tableQueryReq.Offset > 0 {
@@ -275,6 +285,8 @@ func tableQueryBuildSQLCap(tableQueryReq *protodb.TableQueryReq, permissionSqlSt
 
 	if tableQueryReq.Limit > 0 {
 		capacity += len(protosql.SQL_LIMIT) + decimalDigitCount64(int64(tableQueryReq.Limit))
+	} else if tableQueryReq.Offset > 0 {
+		capacity += len(protosql.SQL_LIMIT) + 20
 	}
 	if tableQueryReq.Offset > 0 {
 		capacity += len(protosql.SQL_OFFSET) + decimalDigitCount64(tableQueryReq.Offset)
@@ -348,7 +360,7 @@ func validateTableQueryResultColumns(msgDesc protoreflect.MessageDescriptor, res
 		if strings.TrimSpace(fieldName) == "*" {
 			return fmt.Errorf("result column * must be the only result column")
 		}
-		if err := checkSQLColumnsIsNoInjectionInWhere(fieldName); err != nil {
+		if err := validateExpressionForMessage(fieldName, msgDesc); err != nil {
 			return fmt.Errorf("check result column %s err: %w", fieldName, err)
 		}
 	}
@@ -422,8 +434,7 @@ func buildWhere2ConditionForColumn(dialect sqldb.TDBDialect, placeholder protosq
 		case sqldb.Mysql:
 			switch op {
 			case protodb.WhereOperator_WOP_HAS_KEY:
-				// NOTE: assumes map keys can be addressed as $.<key>.
-				cond = "JSON_CONTAINS_PATH(" + fieldName + ", 'one', CONCAT('$.' , " + buildPlaceholder(placeholder, paraNo) + "))"
+				cond = `JSON_CONTAINS_PATH(` + fieldName + `, 'one', CONCAT('$."', REPLACE(` + buildPlaceholder(placeholder, paraNo) + `, '"', CONCAT(CHAR(92), '"')), '"'))`
 				return cond, []any{valueStr}, 1, nil
 			case protodb.WhereOperator_WOP_CONTAINS:
 				cond = "JSON_CONTAINS(" + fieldName + ", CAST(" + buildPlaceholder(placeholder, paraNo) + " AS JSON))"
@@ -438,7 +449,7 @@ func buildWhere2ConditionForColumn(dialect sqldb.TDBDialect, placeholder protosq
 				return cond, []any{valueStr}, 1, nil
 			case protodb.WhereOperator_WOP_CONTAINS:
 				// valueStr must be a JSON object string
-				cond = "NOT EXISTS (SELECT 1 FROM json_each(" + buildPlaceholder(placeholder, paraNo) + ") b WHERE NOT EXISTS (SELECT 1 FROM json_each(" + fieldName + ") a WHERE a.key = b.key AND a.value = b.value))"
+				cond = "NOT EXISTS (SELECT 1 FROM json_each(" + buildPlaceholder(placeholder, paraNo) + ") b WHERE NOT EXISTS (SELECT 1 FROM json_each(" + fieldName + ") a WHERE a.key = b.key AND a.value = b.value AND a.type = b.type))"
 				return cond, []any{valueStr}, 1, nil
 			default:
 				return "", nil, 0, fmt.Errorf("unsupported operator %v for sqlite map field %s", op, fieldName)
@@ -483,6 +494,10 @@ func buildWhere2ConditionForColumn(dialect sqldb.TDBDialect, placeholder protosq
 		switch op {
 		case protodb.WhereOperator_WOP_CONTAINS:
 			scalar, err := parseScalarString(fieldDesc.Kind(), valueStr)
+			if err != nil {
+				return "", nil, 0, err
+			}
+			scalar, err = postgresScalarQueryArg(fieldDesc.Kind(), scalar)
 			if err != nil {
 				return "", nil, 0, err
 			}
@@ -606,20 +621,30 @@ func parseScalarString(kind protoreflect.Kind, s string) (any, error) {
 		b, err := strconv.ParseBool(strings.ToLower(ss))
 		return b, err
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
-		protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
 		protoreflect.EnumKind:
+		i, err := strconv.ParseInt(ss, 10, 32)
+		if err != nil {
+			return nil, err
+		}
+		return int32(i), nil
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
 		i, err := strconv.ParseInt(ss, 10, 64)
 		if err != nil {
 			return nil, err
 		}
 		return i, nil
-	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind,
-		protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
+		u, err := strconv.ParseUint(ss, 10, 32)
+		if err != nil {
+			return nil, err
+		}
+		return uint32(u), nil
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
 		u, err := strconv.ParseUint(ss, 10, 64)
 		if err != nil {
 			return nil, err
 		}
-		return int64(u), nil
+		return u, nil
 	case protoreflect.FloatKind, protoreflect.DoubleKind:
 		f, err := strconv.ParseFloat(ss, 64)
 		if err != nil {
@@ -634,56 +659,99 @@ func parseScalarString(kind protoreflect.Kind, s string) (any, error) {
 }
 
 func parseScalarJSONArray(kind protoreflect.Kind, s string) (any, error) {
-	var raw []json.RawMessage
-	if err := json.Unmarshal([]byte(s), &raw); err != nil {
-		return nil, err
-	}
 	switch kind {
 	case protoreflect.StringKind:
-		out := make([]string, 0, len(raw))
-		for _, r := range raw {
-			var v string
-			if err := json.Unmarshal(r, &v); err != nil {
-				return nil, err
-			}
-			out = append(out, v)
+		var out []string
+		if err := json.Unmarshal([]byte(s), &out); err != nil {
+			return nil, err
 		}
 		return out, nil
 	case protoreflect.BoolKind:
-		out := make([]bool, 0, len(raw))
-		for _, r := range raw {
-			var v bool
-			if err := json.Unmarshal(r, &v); err != nil {
-				return nil, err
-			}
-			out = append(out, v)
+		var out []bool
+		if err := json.Unmarshal([]byte(s), &out); err != nil {
+			return nil, err
 		}
 		return out, nil
-	case protoreflect.FloatKind, protoreflect.DoubleKind:
-		out := make([]float64, 0, len(raw))
-		for _, r := range raw {
-			var v float64
-			if err := json.Unmarshal(r, &v); err != nil {
-				return nil, err
+	case protoreflect.FloatKind:
+		var out []float32
+		if err := json.Unmarshal([]byte(s), &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	case protoreflect.DoubleKind:
+		var out []float64
+		if err := json.Unmarshal([]byte(s), &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	case protoreflect.BytesKind:
+		var out [][]byte
+		if err := json.Unmarshal([]byte(s), &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
+		protoreflect.EnumKind:
+		var out []int32
+		if err := json.Unmarshal([]byte(s), &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		var out []int64
+		if err := json.Unmarshal([]byte(s), &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
+		var unsigned []uint32
+		if err := json.Unmarshal([]byte(s), &unsigned); err != nil {
+			return nil, err
+		}
+		out := make([]int64, 0, len(unsigned))
+		for _, v := range unsigned {
+			out = append(out, int64(v))
+		}
+		return out, nil
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		var unsigned []uint64
+		if err := json.Unmarshal([]byte(s), &unsigned); err != nil {
+			return nil, err
+		}
+		out := make([]int64, 0, len(unsigned))
+		for _, v := range unsigned {
+			if v > math.MaxInt64 {
+				return nil, fmt.Errorf("uint64 array value %d overflows PostgreSQL bigint", v)
 			}
-			out = append(out, v)
+			out = append(out, int64(v))
 		}
 		return out, nil
 	default:
-		out := make([]int64, 0, len(raw))
-		for _, r := range raw {
-			var v any
-			if err := json.Unmarshal(r, &v); err != nil {
-				return nil, err
-			}
-			iv, err := parseScalarString(kind, fmt.Sprint(v))
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, iv.(int64))
-		}
-		return out, nil
+		return nil, fmt.Errorf("unsupported scalar array kind %v", kind)
 	}
+}
+
+func postgresScalarQueryArg(kind protoreflect.Kind, value any) (any, error) {
+	switch kind {
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
+		switch x := value.(type) {
+		case uint32:
+			return int64(x), nil
+		case uint64:
+			if x > math.MaxInt64 {
+				return nil, fmt.Errorf("uint value %d overflows PostgreSQL bigint", x)
+			}
+			return int64(x), nil
+		}
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		if x, ok := value.(uint64); ok {
+			if x > math.MaxInt64 {
+				return nil, fmt.Errorf("uint64 value %d overflows PostgreSQL bigint", x)
+			}
+			return int64(x), nil
+		}
+	}
+	return value, nil
 }
 
 func WhereOperator2Str(fieldop protodb.WhereOperator) string {

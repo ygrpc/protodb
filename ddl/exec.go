@@ -3,6 +3,7 @@ package ddl
 import (
 	"database/sql"
 	"fmt"
+	"sort"
 )
 
 // ExecSql executes the given SQL statements on the given database.
@@ -24,10 +25,30 @@ func initTable(db *sql.DB, stmt *TDbTableInitSql, initializedTable map[string]st
 		return nil
 	}
 
-	// First initialize dependencies
-	for depName, depStmt := range stmt.DepTableSqlItemMap {
+	// First initialize dependencies in the order they were discovered.
+	visitedDeps := make(map[string]struct{}, len(stmt.DepTableSqlItemMap))
+	for _, depName := range stmt.DepTableNames {
+		depStmt, ok := stmt.DepTableSqlItemMap[depName]
+		if !ok {
+			continue
+		}
+		visitedDeps[depName] = struct{}{}
 		if err := initTable(db, depStmt, initializedTable); err != nil {
 			return fmt.Errorf("executing dependency table %s SQL fail, %w", depName, err)
+		}
+	}
+	if len(visitedDeps) < len(stmt.DepTableSqlItemMap) {
+		depNames := make([]string, 0, len(stmt.DepTableSqlItemMap)-len(visitedDeps))
+		for depName := range stmt.DepTableSqlItemMap {
+			if _, ok := visitedDeps[depName]; !ok {
+				depNames = append(depNames, depName)
+			}
+		}
+		sort.Strings(depNames)
+		for _, depName := range depNames {
+			if err := initTable(db, stmt.DepTableSqlItemMap[depName], initializedTable); err != nil {
+				return fmt.Errorf("executing dependency table %s SQL fail, %w", depName, err)
+			}
 		}
 	}
 

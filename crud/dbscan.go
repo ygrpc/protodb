@@ -7,16 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/ygrpc/protodb/msgstore"
 	"github.com/ygrpc/protodb/pdbutil"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 // interface FieldProtoMsg
@@ -234,6 +236,16 @@ func setProtoMsgFieldDirect(msg proto.Message, fd protoreflect.FieldDescriptor, 
 			pm.Set(fd, protoreflect.ValueOfString(x))
 		case []byte:
 			pm.Set(fd, protoreflect.ValueOfString(string(x)))
+		case time.Time:
+			pm.Set(fd, protoreflect.ValueOfString(pdbutil.TimeISOStr(x)))
+		case [16]byte:
+			pm.Set(fd, protoreflect.ValueOfString(uuid.UUID(x).String()))
+		case map[string]any:
+			b, err := json.Marshal(x)
+			if err != nil {
+				return err
+			}
+			pm.Set(fd, protoreflect.ValueOfString(string(b)))
 		default:
 			pm.Set(fd, protoreflect.ValueOfString(fmt.Sprint(val)))
 		}
@@ -597,11 +609,12 @@ func setProtoMsgMapField(msg proto.Message, fieldDesc protoreflect.FieldDescript
 		}
 
 		if valDesc.Kind() == protoreflect.MessageKind {
-			elemMsg := dynamicpb.NewMessage(valDesc.Message())
+			elemVal := m.NewValue()
+			elemMsg := elemVal.Message().Interface()
 			if err := unmarshalOpts.Unmarshal(raw, elemMsg); err != nil {
 				return err
 			}
-			m.Set(mk, protoreflect.ValueOfMessage(elemMsg.ProtoReflect()))
+			m.Set(mk, elemVal)
 			continue
 		}
 
@@ -630,10 +643,11 @@ func decodeJSONAny(raw json.RawMessage) (any, error) {
 }
 
 func parseMapKeyFromString(kind protoreflect.Kind, s string) (protoreflect.MapKey, error) {
+	if kind == protoreflect.StringKind {
+		return protoreflect.ValueOfString(s).MapKey(), nil
+	}
 	ss := strings.TrimSpace(s)
 	switch kind {
-	case protoreflect.StringKind:
-		return protoreflect.ValueOfString(ss).MapKey(), nil
 	case protoreflect.BoolKind:
 		b, err := strconv.ParseBool(strings.ToLower(ss))
 		if err != nil {
@@ -703,11 +717,12 @@ func setProtoMsgListField(msg proto.Message, fieldDesc protoreflect.FieldDescrip
 		}
 		unmarshalOpts := protojson.UnmarshalOptions{DiscardUnknown: true}
 		for _, raw := range raws {
-			elemMsg := dynamicpb.NewMessage(fieldDesc.Message())
+			elemVal := list.NewElement()
+			elemMsg := elemVal.Message().Interface()
 			if err := unmarshalOpts.Unmarshal(raw, elemMsg); err != nil {
 				return err
 			}
-			list.Append(protoreflect.ValueOfMessage(elemMsg.ProtoReflect()))
+			list.Append(elemVal)
 		}
 		return nil
 	}
@@ -739,11 +754,15 @@ func appendScalarListFromEncodedString(list protoreflect.List, kind protoreflect
 		return nil
 	}
 	if strings.HasPrefix(ss, "[") {
-		var arr []any
+		var arr []json.RawMessage
 		if err := json.Unmarshal([]byte(ss), &arr); err != nil {
 			return err
 		}
-		for _, item := range arr {
+		for _, raw := range arr {
+			item, err := decodeJSONAny(raw)
+			if err != nil {
+				return err
+			}
 			pv, err := scalarElemToProtoreflectValue(kind, item)
 			if err != nil {
 				return err
@@ -758,6 +777,9 @@ func appendScalarListFromEncodedString(list protoreflect.List, kind protoreflect
 			return err
 		}
 		for _, item := range elems {
+			if item == nil {
+				return fmt.Errorf("pg array NULL element cannot be represented in repeated protobuf scalar field")
+			}
 			pv, err := scalarElemToProtoreflectValue(kind, item)
 			if err != nil {
 				return err
@@ -775,6 +797,12 @@ func scalarElemToProtoreflectValue(kind protoreflect.Kind, v any) (protoreflect.
 		switch x := v.(type) {
 		case bool:
 			return protoreflect.ValueOfBool(x), nil
+		case json.Number:
+			i, err := x.Int64()
+			if err != nil {
+				return protoreflect.Value{}, err
+			}
+			return protoreflect.ValueOfBool(i != 0), nil
 		case int64:
 			return protoreflect.ValueOfBool(x != 0), nil
 		case float64:
@@ -799,6 +827,9 @@ func scalarElemToProtoreflectValue(kind protoreflect.Kind, v any) (protoreflect.
 		if err != nil {
 			return protoreflect.Value{}, err
 		}
+		if i < math.MinInt32 || i > math.MaxInt32 {
+			return protoreflect.Value{}, fmt.Errorf("int32 elem value out of range: %d", i)
+		}
 		return protoreflect.ValueOfInt32(int32(i)), nil
 	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
 		i, err := toInt64(v)
@@ -807,17 +838,20 @@ func scalarElemToProtoreflectValue(kind protoreflect.Kind, v any) (protoreflect.
 		}
 		return protoreflect.ValueOfInt64(i), nil
 	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
-		i, err := toInt64(v)
+		u, err := toUint64(v)
 		if err != nil {
 			return protoreflect.Value{}, err
 		}
-		return protoreflect.ValueOfUint32(uint32(i)), nil
+		if u > math.MaxUint32 {
+			return protoreflect.Value{}, fmt.Errorf("uint32 elem value out of range: %d", u)
+		}
+		return protoreflect.ValueOfUint32(uint32(u)), nil
 	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
-		i, err := toInt64(v)
+		u, err := toUint64(v)
 		if err != nil {
 			return protoreflect.Value{}, err
 		}
-		return protoreflect.ValueOfUint64(uint64(i)), nil
+		return protoreflect.ValueOfUint64(u), nil
 	case protoreflect.FloatKind:
 		f, err := toFloat64(v)
 		if err != nil {
@@ -855,6 +889,9 @@ func scalarElemToProtoreflectValue(kind protoreflect.Kind, v any) (protoreflect.
 		if err != nil {
 			return protoreflect.Value{}, err
 		}
+		if i < math.MinInt32 || i > math.MaxInt32 {
+			return protoreflect.Value{}, fmt.Errorf("enum elem value out of range: %d", i)
+		}
 		return protoreflect.ValueOfEnum(protoreflect.EnumNumber(i)), nil
 	default:
 		return protoreflect.Value{}, fmt.Errorf("unsupported list kind %v", kind)
@@ -867,15 +904,7 @@ func toInt64(v any) (int64, error) {
 		if x == "" {
 			return 0, nil
 		}
-		i, err := x.Int64()
-		if err == nil {
-			return i, nil
-		}
-		u, err2 := strconv.ParseUint(x.String(), 10, 64)
-		if err2 == nil {
-			return int64(u), nil
-		}
-		return 0, err
+		return x.Int64()
 	case int:
 		return int64(x), nil
 	case int32:
@@ -885,6 +914,9 @@ func toInt64(v any) (int64, error) {
 	case uint32:
 		return int64(x), nil
 	case uint64:
+		if x > math.MaxInt64 {
+			return 0, fmt.Errorf("cannot convert uint64 %d to int64: out of range", x)
+		}
 		return int64(x), nil
 	case float64:
 		return int64(x), nil
@@ -892,29 +924,12 @@ func toInt64(v any) (int64, error) {
 		if x == "" {
 			return 0, nil
 		}
-		i, err := strconv.ParseInt(x, 10, 64)
-		if err == nil {
-			return i, nil
-		}
-		u, err2 := strconv.ParseUint(x, 10, 64)
-		if err2 == nil {
-			return int64(u), nil
-		}
-		return 0, err
+		return strconv.ParseInt(x, 10, 64)
 	case []byte:
 		if len(x) == 0 {
 			return 0, nil
 		}
-		s := string(x)
-		i, err := strconv.ParseInt(s, 10, 64)
-		if err == nil {
-			return i, nil
-		}
-		u, err2 := strconv.ParseUint(s, 10, 64)
-		if err2 == nil {
-			return int64(u), nil
-		}
-		return 0, err
+		return strconv.ParseInt(string(x), 10, 64)
 	default:
 		return 0, fmt.Errorf("cannot convert %T to int64", v)
 	}
@@ -996,46 +1011,92 @@ func toFloat64(v any) (float64, error) {
 	}
 }
 
-func parsePGArrayLiteral(s string) ([]string, error) {
+type pgArrayScalarElement struct {
+	value  string
+	isNull bool
+}
+
+func parsePGArrayLiteral(s string) ([]any, error) {
 	ss := strings.TrimSpace(s)
 	if len(ss) < 2 || ss[0] != '{' || ss[len(ss)-1] != '}' {
 		return nil, fmt.Errorf("invalid pg array literal: %q", s)
 	}
 	ss = ss[1 : len(ss)-1]
 	if ss == "" {
-		return []string{}, nil
+		return []any{}, nil
 	}
-	out := make([]string, 0)
-	cur := strings.Builder{}
-	inQuotes := false
-	escape := false
-	for i := 0; i < len(ss); i++ {
-		c := ss[i]
-		if escape {
-			cur.WriteByte(c)
-			escape = false
-			continue
+
+	out := make([]any, 0)
+	for i := 0; i < len(ss); {
+		for i < len(ss) && (ss[i] == ' ' || ss[i] == '\t' || ss[i] == '\r' || ss[i] == '\n') {
+			i++
 		}
-		if c == '\\' {
-			escape = true
-			continue
+		if i >= len(ss) {
+			return nil, fmt.Errorf("invalid pg array literal %q: trailing comma", s)
 		}
-		if c == '"' {
-			inQuotes = !inQuotes
-			continue
-		}
-		if c == ',' && !inQuotes {
+
+		if ss[i] == '"' {
+			i++
+			var cur strings.Builder
+			closed := false
+			for i < len(ss) {
+				c := ss[i]
+				if c == '\\' {
+					if i+1 >= len(ss) {
+						return nil, fmt.Errorf("invalid pg array literal %q: unfinished escape", s)
+					}
+					cur.WriteByte(ss[i+1])
+					i += 2
+					continue
+				}
+				if c == '"' {
+					closed = true
+					i++
+					break
+				}
+				cur.WriteByte(c)
+				i++
+			}
+			if !closed {
+				return nil, fmt.Errorf("invalid pg array literal %q: unterminated quoted string", s)
+			}
+			for i < len(ss) && (ss[i] == ' ' || ss[i] == '\t' || ss[i] == '\r' || ss[i] == '\n') {
+				i++
+			}
+			if i < len(ss) && ss[i] != ',' {
+				return nil, fmt.Errorf("invalid pg array literal %q: unexpected character after quoted string", s)
+			}
 			out = append(out, cur.String())
-			cur.Reset()
-			continue
+		} else {
+			var cur strings.Builder
+			for i < len(ss) && ss[i] != ',' {
+				if ss[i] == '\\' {
+					if i+1 >= len(ss) {
+						return nil, fmt.Errorf("invalid pg array literal %q: unfinished escape", s)
+					}
+					cur.WriteByte(ss[i+1])
+					i += 2
+					continue
+				}
+				cur.WriteByte(ss[i])
+				i++
+			}
+			elem := strings.TrimSpace(cur.String())
+			if strings.EqualFold(elem, "NULL") {
+				out = append(out, nil)
+			} else {
+				out = append(out, elem)
+			}
 		}
-		cur.WriteByte(c)
-	}
-	out = append(out, cur.String())
-	for i := range out {
-		out[i] = strings.TrimSpace(out[i])
-		if strings.EqualFold(out[i], "NULL") {
-			out[i] = ""
+
+		if i < len(ss) {
+			if ss[i] != ',' {
+				return nil, fmt.Errorf("invalid pg array literal %q: expected comma", s)
+			}
+			i++
+			if i >= len(ss) {
+				return nil, fmt.Errorf("invalid pg array literal %q: trailing comma", s)
+			}
 		}
 	}
 	return out, nil

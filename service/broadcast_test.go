@@ -14,8 +14,8 @@ import (
 
 func newTestBroadcaster() *TcrudBroadcaster {
 	return &TcrudBroadcaster{
-		fnCrudBroadcastMap:       xsync.NewMap[string, []TfnCrudBroadcastHandler](),
-		fnCrudBroadcastByCodeMap: xsync.NewMap[protodb.CrudReqCode, *xsync.Map[string, []TfnCrudBroadcastHandler]](),
+		fnCrudBroadcastMap:       xsync.NewMap[string, []crudBroadcastRegistration](),
+		fnCrudBroadcastByCodeMap: xsync.NewMap[protodb.CrudReqCode, *xsync.Map[string, []crudBroadcastRegistration]](),
 	}
 }
 

@@ -135,6 +135,18 @@ func buildTestMapDescriptors(t *testing.T) (msgDesc protoreflect.MessageDescript
 	return msgDesc, mInt64Str, mStrSub, mBoolI32, subMsgDesc
 }
 
+func TestSetProtoMsgField_MapStringKeyPreservesWhitespace(t *testing.T) {
+	msgDesc, _, _, _, _ := buildTestMapDescriptors(t)
+	msg := dynamicpb.NewMessage(msgDesc)
+	field := msgDesc.Fields().ByName("m_str_sub")
+	if err := SetProtoMsgField(msg, field, `{" key ":{"name":"v"}}`); err != nil {
+		t.Fatalf("SetProtoMsgField: %v", err)
+	}
+	if got := msg.ProtoReflect().Get(field).Map().Get(protoreflect.ValueOfString(" key ").MapKey()).Message().Get(msgDesc.ParentFile().Messages().ByName("SubMsg").Fields().ByName("name")).String(); got != "v" {
+		t.Fatalf("whitespace map key was not preserved, value=%q", got)
+	}
+}
+
 func TestEncodeSQLArg_MapScalar_JSON(t *testing.T) {
 	_, mInt64Str, _, _, _ := buildTestMapDescriptors(t)
 
@@ -269,8 +281,8 @@ func TestBuildWhere2Condition_MapOperators_AllDialects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlite contains: %v", err)
 	}
-	if !strings.Contains(cond, "NOT EXISTS") {
-		t.Fatalf("unexpected sqlite contains cond: %s", cond)
+	if !strings.Contains(cond, "NOT EXISTS") || !strings.Contains(cond, "a.type = b.type") {
+		t.Fatalf("unexpected sqlite contains condition without JSON type equality: %s", cond)
 	}
 	if inc != 1 || len(args) != 1 || args[0] != "{\"1\":\"a\"}" {
 		t.Fatalf("unexpected sqlite contains args/inc: %#v %d", args, inc)

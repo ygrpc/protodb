@@ -5,7 +5,9 @@ import (
 	"os"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/ygrpc/protodb/sqldb"
 )
 
 func TestSearchPgVersionInDB_Integration(t *testing.T) {
@@ -26,6 +28,34 @@ func TestSearchPgVersionInDB_Integration(t *testing.T) {
 	}
 	if gotVersion.Major <= 0 {
 		t.Fatalf("invalid pg major version: %+v", gotVersion)
+	}
+}
+
+func TestGetPgVersionTransactionWithoutRootDBSkipsProbe(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mock.ExpectBegin()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := GetPgVersion(sqldb.NewTxWithDialectType(tx, sqldb.Postgres))
+	if err != nil {
+		t.Fatalf("GetPgVersion: %v", err)
+	}
+	if version != (TpgVersion{}) {
+		t.Fatalf("GetPgVersion = %+v, want unknown version", version)
+	}
+	mock.ExpectRollback()
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 

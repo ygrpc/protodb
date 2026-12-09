@@ -111,14 +111,14 @@ func TestDbMigrateTableMysql_AddsMissingColumnsAndUniqueIndex(t *testing.T) {
 
 	msg, msgDesc := buildDDLMySQLDescriptors(t)
 
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?)")).
-		WithArgs("TestMsg").
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (SELECT table_name FROM information_schema.tables WHERE table_schema = COALESCE(NULLIF(?,''), DATABASE()) AND table_name = ?)")).
+		WithArgs("", "TestMsg").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?")).
-		WithArgs("TestMsg").
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT column_name FROM information_schema.columns WHERE table_schema = COALESCE(NULLIF(?,''), DATABASE()) AND table_name = ?")).
+		WithArgs("", "TestMsg").
 		WillReturnRows(sqlmock.NewRows([]string{"column_name"}).AddRow("id"))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT column_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ? ORDER BY seq_in_index")).
-		WithArgs("TestMsg", "uk_TestMsg_email").
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT column_name FROM information_schema.statistics WHERE table_schema = COALESCE(NULLIF(?,''), DATABASE()) AND table_name = ? AND index_name = ? ORDER BY seq_in_index")).
+		WithArgs("", "TestMsg", "uk_TestMsg_email").
 		WillReturnRows(sqlmock.NewRows([]string{"column_name"}))
 
 	migrateItem := &TDbTableInitSql{

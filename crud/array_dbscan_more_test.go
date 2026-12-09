@@ -44,11 +44,35 @@ func TestParsePGArrayLiteral_QuotesEscapesNULL(t *testing.T) {
 	if elems[1] != "c" {
 		t.Fatalf("unexpected elem1: %q", elems[1])
 	}
-	if elems[2] != "" {
-		t.Fatalf("expected NULL->empty string, got %q", elems[2])
+	if elems[2] != nil {
+		t.Fatalf("expected NULL->nil, got %#v", elems[2])
 	}
 	if elems[3] != "1" {
 		t.Fatalf("unexpected elem3: %q", elems[3])
+	}
+}
+
+func TestParsePGArrayLiteral_PreservesQuotedNullSpacesAndEscapes(t *testing.T) {
+	elems, err := parsePGArrayLiteral(`{"NULL",NULL," a ","a\"b","a,b","a\\b"}`)
+	if err != nil {
+		t.Fatalf("parsePGArrayLiteral: %v", err)
+	}
+	want := []any{"NULL", nil, " a ", `a"b`, "a,b", `a\b`}
+	if len(elems) != len(want) {
+		t.Fatalf("len=%d want %d: %#v", len(elems), len(want), elems)
+	}
+	for i := range want {
+		if elems[i] != want[i] {
+			t.Fatalf("elem[%d]=%#v want %#v (all=%#v)", i, elems[i], want[i], elems)
+		}
+	}
+}
+
+func TestParsePGArrayLiteral_RejectsUnclosedQuoteAndEscape(t *testing.T) {
+	for _, input := range []string{`{"abc}`, `{"abc\}`, `{NULL,}`} {
+		if _, err := parsePGArrayLiteral(input); err == nil {
+			t.Fatalf("expected error for %q", input)
+		}
 	}
 }
 

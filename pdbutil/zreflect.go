@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unsafe"
 
 	"github.com/google/uuid"
 	"github.com/puzpuzpuz/xsync/v4"
@@ -37,12 +36,6 @@ func cachedField(v reflect.Value, name string) reflect.Value {
 	fieldIndexCache.Store(key, index)
 	return v.FieldByIndex(index)
 }
-
-const (
-	microsecondsPerSecond = 1000000
-	microsecondsPerMinute = 60 * microsecondsPerSecond
-	microsecondsPerHour   = 60 * microsecondsPerMinute
-)
 
 var WarnInt2StrInSetField = true
 
@@ -121,16 +114,82 @@ func GetFieldTag(obj interface{}, fieldName, tagKey string) (string, error) {
 // SetField sets the provided obj field with provided value. obj param has
 // to be a pointer to a struct, otherwise it will soundly fail. Provided
 // value type should match with the struct field you're trying to set.
-func SetField(obj interface{}, name string, value interface{}) error {
-	val := reflect.ValueOf(value)
-
-	if !val.IsValid() {
-		//ignore all invalid val
-		return nil
+func convertIntegerValue(target reflect.Type, source reflect.Value) (reflect.Value, bool, error) {
+	if !isIntegerKind(source.Kind()) || !isIntegerKind(target.Kind()) {
+		return reflect.Value{}, false, nil
 	}
 
-	// Fetch the field reflect.Value
-	structValue := reflect.ValueOf(obj).Elem()
+	targetKind := target.Kind()
+	bits := target.Bits()
+	if isSignedIntegerKind(targetKind) {
+		var value int64
+		if isUnsignedIntegerKind(source.Kind()) {
+			u := source.Uint()
+			max := uint64(1)<<(bits-1) - 1
+			if u > max {
+				return reflect.Value{}, true, fmt.Errorf("integer %d overflows %s", u, target)
+			}
+			value = int64(u)
+		} else {
+			value = source.Int()
+			if bits < 64 {
+				min, max := -(int64(1) << (bits - 1)), (int64(1)<<(bits-1))-1
+				if value < min || value > max {
+					return reflect.Value{}, true, fmt.Errorf("integer %d overflows %s", value, target)
+				}
+			}
+		}
+		return reflect.ValueOf(value).Convert(target), true, nil
+	}
+
+	var value uint64
+	if isUnsignedIntegerKind(source.Kind()) {
+		value = source.Uint()
+	} else {
+		if source.Int() < 0 {
+			return reflect.Value{}, true, fmt.Errorf("negative integer %d cannot be assigned to %s", source.Int(), target)
+		}
+		value = uint64(source.Int())
+	}
+	if bits < 64 && value > (uint64(1)<<bits)-1 {
+		return reflect.Value{}, true, fmt.Errorf("integer %d overflows %s", value, target)
+	}
+	return reflect.ValueOf(value).Convert(target), true, nil
+}
+
+func isIntegerKind(kind reflect.Kind) bool {
+	return isSignedIntegerKind(kind) || isUnsignedIntegerKind(kind)
+}
+
+func isSignedIntegerKind(kind reflect.Kind) bool {
+	return kind >= reflect.Int && kind <= reflect.Int64
+}
+
+func isUnsignedIntegerKind(kind reflect.Kind) bool {
+	return kind >= reflect.Uint && kind <= reflect.Uint64
+}
+
+func SetField(obj interface{}, name string, value interface{}) error {
+	val := reflect.ValueOf(value)
+	for val.IsValid() && (val.Kind() == reflect.Pointer || val.Kind() == reflect.Interface) {
+		if val.IsNil() {
+			return nil
+		}
+		val = val.Elem()
+	}
+	if !val.IsValid() {
+		return nil
+	}
+	value = val.Interface()
+
+	objValue := reflect.ValueOf(obj)
+	if !objValue.IsValid() || objValue.Kind() != reflect.Pointer || objValue.IsNil() {
+		return errors.New("cannot use SetField on a nil or non-pointer value")
+	}
+	structValue := objValue.Elem()
+	if structValue.Kind() != reflect.Struct {
+		return errors.New("cannot use SetField on a pointer to non-struct value")
+	}
 	structFieldValue := cachedField(structValue, name)
 
 	if !structFieldValue.IsValid() {
@@ -145,8 +204,23 @@ func SetField(obj interface{}, name string, value interface{}) error {
 	structFieldType := structFieldValue.Type()
 
 	valType := val.Type()
+	if structFieldType != valType && valType.Kind() == reflect.Pointer {
+		if val.IsNil() {
+			return nil
+		}
+		val = val.Elem()
+		value = val.Interface()
+		valType = val.Type()
+	}
 
 	if structFieldType != valType {
+		if converted, ok, err := convertIntegerValue(structFieldType, val); ok {
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			structFieldValue.Set(converted)
+			return nil
+		}
 		//fmt.Println("name:", name, "v type:", valType.String())
 		switch structFieldType.Kind() {
 		case reflect.Int32:
@@ -221,7 +295,7 @@ func SetField(obj interface{}, name string, value interface{}) error {
 
 			case "[16]uint8":
 				uuid16 := value.([16]uint8)
-				uuidv := *(*uuid.UUID)(unsafe.Pointer(&uuid16))
+				uuidv := uuid.UUID(uuid16)
 				val = reflect.ValueOf(uuidv.String())
 				goto SETVALUE
 
@@ -243,22 +317,8 @@ func SetField(obj interface{}, name string, value interface{}) error {
 				goto SETVALUE
 			case "int64":
 				usec := value.(int64)
-
-				if strings.Contains(name, "Time") || strings.Contains(name, "time") {
-					//time format, Number of microseconds since midnight
-					hours := usec / microsecondsPerHour
-					usec -= hours * microsecondsPerHour
-					minutes := usec / microsecondsPerMinute
-					usec -= minutes * microsecondsPerMinute
-					seconds := usec / microsecondsPerSecond
-					//usec -= seconds * microsecondsPerSecond
-
-					s := fmt.Sprintf("%02d:%02d:%02d", hours, minutes, seconds)
-					val = reflect.ValueOf(s)
-				} else {
-					s := strconv.FormatInt(usec, 10)
-					val = reflect.ValueOf(s)
-				}
+				s := strconv.FormatInt(usec, 10)
+				val = reflect.ValueOf(s)
 				goto SETVALUE
 			case "*interface {}":
 				ptr := value.(*any)

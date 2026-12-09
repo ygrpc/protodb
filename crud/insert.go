@@ -71,10 +71,11 @@ func dbInsertReturn(db sqldb.DB, msg proto.Message, msgLastFieldNo int32, dbsche
 		if err != nil {
 			return nil, err
 		}
-		if err := mysqlPopulateInsertPrimaryKey(msg, msgDesc, msgFieldDescs, result); err != nil {
+		lookupMsg, err := mysqlCloneMessageWithInsertPrimaryKey(msg, msgDesc, msgFieldDescs, result)
+		if err != nil {
 			return nil, err
 		}
-		return mysqlSelectReturnedMsg(db, msg, dbschema, tableName, msgDesc, msgFieldDescs)
+		return mysqlSelectReturnedMsg(db, lookupMsg, dbschema, tableName, msgDesc, msgFieldDescs)
 	}
 
 	sqlStr, sqlVals, err := dbBuildSqlInsert(msg, msgLastFieldNo, dbschema, tableName, msgDesc, msgFieldDescs, dbdialect, true)
@@ -199,6 +200,9 @@ func dbBuildSqlInsert(msgobj proto.Message, msgLastFieldNo int32, dbschema strin
 			}
 		}
 		vals = append(vals, val)
+	}
+	if columntCount == 0 {
+		return "", nil, fmt.Errorf("no field need insert")
 	}
 	//sb.WriteString(protosql.SQL_RIGHT_PARENTHESES)
 	//sb.WriteString(protosql.SQL_INSERT_VALUES)

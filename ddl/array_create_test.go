@@ -101,6 +101,34 @@ func TestGetSqlTypeStr_RepeatedFields(t *testing.T) {
 	}
 }
 
+func TestDbCreateSQL_WithoutPrimaryKeyDoesNotEmitEmptyPrimaryKey(t *testing.T) {
+	fdp := &descriptorpb.FileDescriptorProto{
+		Syntax:  strPtr("proto3"),
+		Name:    strPtr("ddl_no_primary_test.proto"),
+		Package: strPtr("test"),
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: strPtr("NoPrimary"),
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name:   strPtr("name"),
+				Number: int32Ptr(1),
+				Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+			}},
+		}},
+	}
+	fd, err := protodesc.NewFile(fdp, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := DbCreateSQL(nil, dynamicpb.NewMessage(fd.Messages().ByName("NoPrimary")), "", false, false, map[string]*TDbTableInitSql{})
+	if err != nil {
+		t.Fatalf("DbCreateSQL: %v", err)
+	}
+	if strings.Contains(strings.Join(item.SqlStr, "\\n"), "PRIMARY KEY ( )") {
+		t.Fatalf("unexpected empty primary key: %#v", item.SqlStr)
+	}
+}
+
 func TestDbCreateSQL_RepeatedDefaults_Postgres(t *testing.T) {
 	db, err := sql.Open("pgx", "postgres://user:pass@localhost:5432/db?sslmode=disable")
 	if err != nil {

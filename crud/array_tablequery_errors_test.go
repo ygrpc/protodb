@@ -207,7 +207,7 @@ func TestTableQueryBuildSql_AllowsResultColumnExpressions(t *testing.T) {
 
 	sqlStr, _, err := TableQueryBuildSql(db, msgDesc, &protodb.TableQueryReq{
 		TableName:         string(msgDesc.Name()),
-		ResultColumnNames: []string{"trim(TableName)", "fn(gn(SchemeName))", "Limit::integer", "count(*)"},
+		ResultColumnNames: []string{"trim(TableName)", "upper(lower(SchemeName))", "Limit::integer", "count(*)"},
 	}, "", nil)
 	if err != nil {
 		t.Fatalf("TableQueryBuildSql: %v", err)

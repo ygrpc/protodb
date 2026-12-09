@@ -8,6 +8,18 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
+func TestDialectHelpersHandleUnknownAndNil(t *testing.T) {
+	if got := GetDBDriverName(nil); got != "<nil>" {
+		t.Fatalf("GetDBDriverName(nil) = %q, want <nil>", got)
+	}
+	if got := Unknown.String(); got != "Unknown TDBDialect:0" {
+		t.Fatalf("Unknown.String() = %q", got)
+	}
+	if got := BuildDbTableName("users", "tenant", Mysql); got != "tenant.users" {
+		t.Fatalf("MySQL table name = %q, want tenant.users", got)
+	}
+}
+
 func TestGetDBPlaceholderCacheStoresItem(t *testing.T) {
 	restoreLogOutput := discardLogOutput()
 	defer restoreLogOutput()

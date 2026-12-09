@@ -88,6 +88,13 @@ func TestEncodeSQLArg_RepeatedUint64_PostgresConvert(t *testing.T) {
 	}
 }
 
+func TestEncodeSQLArg_RepeatedUint64_PostgresRejectsOverflow(t *testing.T) {
+	_, u64Field, _, _, _ := buildTestArrayDescriptors(t)
+	if _, err := EncodeSQLArg(u64Field, sqldb.Postgres, []uint64{1 << 63}); err == nil {
+		t.Fatal("expected uint64 overflow error")
+	}
+}
+
 func TestEncodeSQLArg_RepeatedString_SQLiteJSON(t *testing.T) {
 	_, _, strsField, _, _ := buildTestArrayDescriptors(t)
 	v, err := EncodeSQLArg(strsField, sqldb.SQLite, []string{"a", "b"})

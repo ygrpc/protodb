@@ -22,10 +22,10 @@ func TestParseScalarString_AllKinds(t *testing.T) {
 		{"bool_0", protoreflect.BoolKind, "0", false},
 		{"bool_true", protoreflect.BoolKind, "true", true},
 		{"int64", protoreflect.Int64Kind, "-2", int64(-2)},
-		{"uint64", protoreflect.Uint64Kind, "2", int64(2)},
+		{"uint64", protoreflect.Uint64Kind, "2", uint64(2)},
 		{"double", protoreflect.DoubleKind, "1.5", float64(1.5)},
 		{"string", protoreflect.StringKind, " abc ", " abc "},
-		{"enum", protoreflect.EnumKind, "3", int64(3)},
+		{"enum", protoreflect.EnumKind, "3", int32(3)},
 		{"bytes_default", protoreflect.BytesKind, "abc", "abc"},
 		{"unknown_default", protoreflect.GroupKind, "xyz", "xyz"},
 	}
@@ -118,12 +118,12 @@ func TestParseScalarJSONArray_AllKinds(t *testing.T) {
 		t.Fatalf("unexpected int arr: %#v", got)
 	}
 
-	// enum falls into default int64 path
+	// enum uses the protobuf int32 representation
 	got, err = parseScalarJSONArray(protoreflect.EnumKind, "[1,2]")
 	if err != nil {
 		t.Fatalf("parseScalarJSONArray enum: %v", err)
 	}
-	if !reflect.DeepEqual(got, []int64{1, 2}) {
+	if !reflect.DeepEqual(got, []int32{1, 2}) {
 		t.Fatalf("unexpected enum arr: %#v", got)
 	}
 }

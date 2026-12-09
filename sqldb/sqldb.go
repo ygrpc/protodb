@@ -54,7 +54,7 @@ func (this TDBDialect) String() string {
 	case SQLite:
 		return "SQLite"
 	}
-	return "Unknown TDBDialect:%d" + strconv.Itoa(int(this))
+	return "Unknown TDBDialect:" + strconv.Itoa(int(this))
 
 }
 
@@ -141,6 +141,9 @@ func ClearDBDialectCache(db *sql.DB) bool {
 
 // GetDBDriverName get db driver name string of sql.db
 func GetDBDriverName(db *sql.DB) string {
+	if db == nil {
+		return "<nil>"
+	}
 	driver := db.Driver()
 	return reflect.TypeOf(driver).String()
 }
@@ -152,7 +155,7 @@ func BuildDbTableName(tableName string, dbschema string, dbdialect TDBDialect) s
 		//use default table name
 	} else {
 		switch dbdialect {
-		case Postgres, Oracle:
+		case Postgres, Oracle, Mysql:
 			dbtableName = dbschema + "." + tableName
 		default:
 			dbtableName = dbschema + tableName
