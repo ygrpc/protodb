@@ -292,10 +292,16 @@ func protoReflectScalarListToGoSlice(kind protoreflect.Kind, listValue protorefl
 			out = append(out, listValue.Get(i).Bool())
 		}
 		return out, nil
-	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind, protoreflect.EnumKind:
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
 		out := make([]int32, 0, listValue.Len())
 		for i := 0; i < listValue.Len(); i++ {
 			out = append(out, int32(listValue.Get(i).Int()))
+		}
+		return out, nil
+	case protoreflect.EnumKind:
+		out := make([]int32, 0, listValue.Len())
+		for i := 0; i < listValue.Len(); i++ {
+			out = append(out, int32(listValue.Get(i).Enum()))
 		}
 		return out, nil
 	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:

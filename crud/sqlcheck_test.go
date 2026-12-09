@@ -13,6 +13,8 @@ func TestSQLExpressionWhitelistAndLexicalSafety(t *testing.T) {
 		"TableName + 1e6",
 		"lower(TableName)",
 		"coalesce(TableName, 'x')",
+		"TableName::text",
+		"TableName::text[]",
 	} {
 		if err := validateExpressionForMessage(expression, msgDesc); err != nil {
 			t.Errorf("expected %q to be allowed: %v", expression, err)
@@ -28,6 +30,9 @@ func TestSQLExpressionWhitelistAndLexicalSafety(t *testing.T) {
 		"repeat('a', 100000000)",
 		"schema.lower(TableName)",
 		"TableName LIMIT 1",
+		"TableName::123 + TableName",
+		"TableName::(text)",
+		"TableName::",
 	} {
 		if err := validateExpressionForMessage(expression, msgDesc); err == nil {
 			t.Errorf("expected %q to be rejected", expression)

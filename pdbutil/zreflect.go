@@ -170,18 +170,6 @@ func isUnsignedIntegerKind(kind reflect.Kind) bool {
 }
 
 func SetField(obj interface{}, name string, value interface{}) error {
-	val := reflect.ValueOf(value)
-	for val.IsValid() && (val.Kind() == reflect.Pointer || val.Kind() == reflect.Interface) {
-		if val.IsNil() {
-			return nil
-		}
-		val = val.Elem()
-	}
-	if !val.IsValid() {
-		return nil
-	}
-	value = val.Interface()
-
 	objValue := reflect.ValueOf(obj)
 	if !objValue.IsValid() || objValue.Kind() != reflect.Pointer || objValue.IsNil() {
 		return errors.New("cannot use SetField on a nil or non-pointer value")
@@ -201,19 +189,47 @@ func SetField(obj interface{}, name string, value interface{}) error {
 		return fmt.Errorf("cannot set %s field value", name)
 	}
 
+	val := reflect.ValueOf(value)
+	if !val.IsValid() {
+		return nil
+	}
+	if (val.Kind() == reflect.Pointer || val.Kind() == reflect.Interface) && val.IsNil() {
+		return nil
+	}
+
 	structFieldType := structFieldValue.Type()
 
-	valType := val.Type()
-	if structFieldType != valType && valType.Kind() == reflect.Pointer {
+	for val.IsValid() && structFieldType != val.Type() && (val.Kind() == reflect.Pointer || val.Kind() == reflect.Interface) {
 		if val.IsNil() {
 			return nil
 		}
 		val = val.Elem()
-		value = val.Interface()
-		valType = val.Type()
 	}
+	if !val.IsValid() {
+		return nil
+	}
+	value = val.Interface()
+	valType := val.Type()
 
 	if structFieldType != valType {
+		if structFieldType.Kind() == reflect.Pointer {
+			elemType := structFieldType.Elem()
+			if valType == elemType {
+				ptr := reflect.New(elemType)
+				ptr.Elem().Set(val)
+				structFieldValue.Set(ptr)
+				return nil
+			}
+			if converted, ok, err := convertIntegerValue(elemType, val); ok {
+				if err != nil {
+					return fmt.Errorf("%s: %w", name, err)
+				}
+				ptr := reflect.New(elemType)
+				ptr.Elem().Set(converted)
+				structFieldValue.Set(ptr)
+				return nil
+			}
+		}
 		if converted, ok, err := convertIntegerValue(structFieldType, val); ok {
 			if err != nil {
 				return fmt.Errorf("%s: %w", name, err)

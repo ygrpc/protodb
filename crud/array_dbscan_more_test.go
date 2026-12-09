@@ -3,6 +3,7 @@ package crud
 import (
 	"testing"
 
+	"github.com/ygrpc/protodb/sqldb"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -179,4 +180,61 @@ func buildTestFileDescriptorProtoForScalarList(t *testing.T, fieldName string, t
 		t.Fatalf("protodesc.NewFile: %v", err)
 	}
 	return fd
+}
+
+func TestEncodeSQLArg_RepeatedEnumProtoreflectListDoesNotPanic(t *testing.T) {
+	fd, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name:    strPtr("enum_list_test.proto"),
+		Package: strPtr("enumtest"),
+		Syntax:  strPtr("proto3"),
+		EnumType: []*descriptorpb.EnumDescriptorProto{
+			{
+				Name: strPtr("Status"),
+				Value: []*descriptorpb.EnumValueDescriptorProto{
+					{Name: strPtr("STATUS_UNSPECIFIED"), Number: int32Ptr(0)},
+					{Name: strPtr("STATUS_ACTIVE"), Number: int32Ptr(2)},
+				},
+			},
+		},
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: strPtr("Holder"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:     strPtr("statuses"),
+						Number:   int32Ptr(1),
+						Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
+						Type:     descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum(),
+						TypeName: strPtr(".enumtest.Status"),
+					},
+				},
+			},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("protodesc.NewFile: %v", err)
+	}
+	msgDesc := fd.Messages().ByName("Holder")
+	enumField := msgDesc.Fields().ByName("statuses")
+	msg := dynamicpb.NewMessage(msgDesc)
+	list := msg.ProtoReflect().Mutable(enumField).List()
+	list.Append(protoreflect.ValueOfEnum(0))
+	list.Append(protoreflect.ValueOfEnum(2))
+
+	pgArg, err := EncodeSQLArg(enumField, sqldb.Postgres, list)
+	if err != nil {
+		t.Fatalf("EncodeSQLArg Postgres: %v", err)
+	}
+	slice, ok := pgArg.([]int32)
+	if !ok || len(slice) != 2 || slice[0] != 0 || slice[1] != 2 {
+		t.Fatalf("EncodeSQLArg Postgres = %#v, want []int32{0, 2}", pgArg)
+	}
+
+	mysqlArg, err := EncodeSQLArg(enumField, sqldb.Mysql, list)
+	if err != nil {
+		t.Fatalf("EncodeSQLArg Mysql: %v", err)
+	}
+	if mysqlArg != "[0,2]" {
+		t.Fatalf("EncodeSQLArg Mysql = %#v, want [0,2]", mysqlArg)
+	}
 }

@@ -123,16 +123,6 @@ func getMsgFieldInfos(msgFieldsDesc protoreflect.FieldDescriptors) []msgFieldInf
 
 func IsZeroValue(val interface{}) bool {
 	switch v := val.(type) {
-	case protoreflect.Map:
-		return v.Len() == 0
-	case protoreflect.List:
-		return v.Len() == 0
-	}
-	rv := reflect.ValueOf(val)
-	if rv.IsValid() && (rv.Kind() == reflect.Map || rv.Kind() == reflect.Slice) && rv.Len() == 0 {
-		return true
-	}
-	switch v := val.(type) {
 	case nil:
 		return true
 	case string:
@@ -165,6 +155,14 @@ func IsZeroValue(val interface{}) bool {
 		return v == 0
 	case bool:
 		return false
+	case protoreflect.Map:
+		return v.Len() == 0
+	case protoreflect.List:
+		return v.Len() == 0
+	}
+	rv := reflect.ValueOf(val)
+	if rv.IsValid() && (rv.Kind() == reflect.Map || rv.Kind() == reflect.Slice) && rv.Len() == 0 {
+		return true
 	}
 	valStr := fmt.Sprint(val)
 	return len(valStr) == 0 || valStr == "0"

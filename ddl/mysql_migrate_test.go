@@ -88,6 +88,28 @@ func buildDDLMySQLDescriptors(t *testing.T) (proto.Message, protoreflect.Message
 	return dynamicpb.NewMessage(msgDesc), msgDesc
 }
 
+func TestExecSqlRunsDependenciesInDeclaredOrder(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mock.ExpectExec(regexp.QuoteMeta("CREATE C")).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(regexp.QuoteMeta("CREATE B")).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(regexp.QuoteMeta("CREATE A")).WillReturnResult(sqlmock.NewResult(0, 0))
+	a := &TDbTableInitSql{TableName: "A", SqlStr: []string{"CREATE A"}, DepTableNames: []string{"C", "B"}, DepTableSqlItemMap: map[string]*TDbTableInitSql{
+		"B": {TableName: "B", SqlStr: []string{"CREATE B"}},
+		"C": {TableName: "C", SqlStr: []string{"CREATE C"}},
+	}}
+	if err := ExecSql(db, []*TDbTableInitSql{a}); err != nil {
+		t.Fatalf("ExecSql: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCreateOneUniqueKeySql_MysqlOmitsIfNotExists(t *testing.T) {
 	msg, msgDesc := buildDDLMySQLDescriptors(t)
 	_ = msg

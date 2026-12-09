@@ -778,7 +778,8 @@ func appendScalarListFromEncodedString(list protoreflect.List, kind protoreflect
 		}
 		for _, item := range elems {
 			if item == nil {
-				return fmt.Errorf("pg array NULL element cannot be represented in repeated protobuf scalar field")
+				list.Append(list.NewElement())
+				continue
 			}
 			pv, err := scalarElemToProtoreflectValue(kind, item)
 			if err != nil {
@@ -1009,11 +1010,6 @@ func toFloat64(v any) (float64, error) {
 	default:
 		return 0, fmt.Errorf("cannot convert %T to float64", v)
 	}
-}
-
-type pgArrayScalarElement struct {
-	value  string
-	isNull bool
 }
 
 func parsePGArrayLiteral(s string) ([]any, error) {

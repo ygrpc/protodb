@@ -434,7 +434,7 @@ func buildWhere2ConditionForColumn(dialect sqldb.TDBDialect, placeholder protosq
 		case sqldb.Mysql:
 			switch op {
 			case protodb.WhereOperator_WOP_HAS_KEY:
-				cond = `JSON_CONTAINS_PATH(` + fieldName + `, 'one', CONCAT('$."', REPLACE(` + buildPlaceholder(placeholder, paraNo) + `, '"', CONCAT(CHAR(92), '"')), '"'))`
+				cond = `JSON_CONTAINS_PATH(` + fieldName + `, 'one', CONCAT('$."', REPLACE(REPLACE(` + buildPlaceholder(placeholder, paraNo) + `, CHAR(92), CONCAT(CHAR(92), CHAR(92))), '"', CONCAT(CHAR(92), '"')), '"'))`
 				return cond, []any{valueStr}, 1, nil
 			case protodb.WhereOperator_WOP_CONTAINS:
 				cond = "JSON_CONTAINS(" + fieldName + ", CAST(" + buildPlaceholder(placeholder, paraNo) + " AS JSON))"

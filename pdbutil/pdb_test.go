@@ -437,3 +437,50 @@ func TestSetFieldRejectsIntegerOverflow(t *testing.T) {
 		t.Fatalf("nil typed pointer should be treated as null: %v", err)
 	}
 }
+
+func TestSetFieldPointerAndOptionalFields(t *testing.T) {
+	type nested struct {
+		Name string
+	}
+	type target struct {
+		Sub    *nested
+		OptStr *string
+		OptInt *int32
+	}
+
+	obj := &target{}
+	sub := &nested{Name: "child"}
+	if err := SetField(obj, "Sub", sub); err != nil {
+		t.Fatalf("SetField pointer struct: %v", err)
+	}
+	if obj.Sub != sub || obj.Sub.Name != "child" {
+		t.Fatalf("Sub = %#v, want %#v", obj.Sub, sub)
+	}
+
+	var nilSub *nested
+	objNil := &target{}
+	if err := SetField(objNil, "Sub", nilSub); err != nil {
+		t.Fatalf("SetField nil pointer struct: %v", err)
+	}
+	if objNil.Sub != nil {
+		t.Fatalf("Sub = %#v, want nil", objNil.Sub)
+	}
+
+	if err := SetField(obj, "OptStr", "hello"); err != nil {
+		t.Fatalf("SetField optional string from value: %v", err)
+	}
+	if obj.OptStr == nil || *obj.OptStr != "hello" {
+		t.Fatalf("OptStr = %#v, want hello", obj.OptStr)
+	}
+
+	if err := SetField(obj, "OptInt", int64(42)); err != nil {
+		t.Fatalf("SetField optional int32 from int64: %v", err)
+	}
+	if obj.OptInt == nil || *obj.OptInt != 42 {
+		t.Fatalf("OptInt = %#v, want 42", obj.OptInt)
+	}
+
+	if err := SetField(obj, "OptInt", int64(1<<31)); err == nil {
+		t.Fatal("expected overflow error for optional int32")
+	}
+}

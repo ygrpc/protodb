@@ -59,6 +59,34 @@ func TestGetPgVersionTransactionWithoutRootDBSkipsProbe(t *testing.T) {
 	}
 }
 
+func TestGetPgVersionRawTransactionSkipsProbe(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mock.ExpectBegin()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := GetPgVersion(tx)
+	if err != nil {
+		t.Fatalf("GetPgVersion: %v", err)
+	}
+	if version != (TpgVersion{}) {
+		t.Fatalf("GetPgVersion = %+v, want unknown version", version)
+	}
+	mock.ExpectRollback()
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestExtractPgNumericVersion(t *testing.T) {
 	tests := []struct {
 		in   string

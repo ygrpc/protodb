@@ -347,6 +347,17 @@ func validateExpressionForMessage(expr string, msgDesc protoreflect.MessageDescr
 	afterCast := false
 	for i := 0; i < exprEnd; i++ {
 		tok := tokens[i]
+		if afterCast {
+			if tok.kind != sqlExprTokenIdentifier {
+				return fmt.Errorf("expression cast operator requires type name, got %q", tok.value)
+			}
+			lowerName := strings.ToLower(tok.value)
+			if _, ok := allowedSQLCastTypes[lowerName]; !ok {
+				return fmt.Errorf("expression uses unsupported cast type %q", tok.value)
+			}
+			afterCast = false
+			continue
+		}
 		if tok.kind == sqlExprTokenSymbol {
 			switch tok.value {
 			case "(":
@@ -380,13 +391,6 @@ func validateExpressionForMessage(expr string, msgDesc protoreflect.MessageDescr
 		}
 
 		lowerName := strings.ToLower(tok.value)
-		if afterCast {
-			if _, ok := allowedSQLCastTypes[lowerName]; !ok {
-				return fmt.Errorf("expression uses unsupported cast type %q", tok.value)
-			}
-			afterCast = false
-			continue
-		}
 		isFunctionCall := i+1 < exprEnd && tokens[i+1].kind == sqlExprTokenSymbol && tokens[i+1].value == "("
 		if msgDesc != nil && !isFunctionCall && expressionMessageHasField(msgDesc, tok.value) {
 			continue

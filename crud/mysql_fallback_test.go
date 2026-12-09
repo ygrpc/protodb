@@ -1,6 +1,7 @@
 package crud
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -106,15 +107,35 @@ func TestMysqlSupportsReturning(t *testing.T) {
 
 func TestSQLBuildersRejectEmptyInsertAndUpdates(t *testing.T) {
 	msg, desc := newUserMessage(t, 1, "", nil)
-	_, _, err := dbBuildSqlInsert(msg, 1, "", "User", desc, desc.Fields(), sqldb.Postgres, false)
-	if err == nil {
-		t.Fatal("expected empty insert error")
+	noInsertOptions := &descriptorpb.FieldOptions{}
+	proto.SetExtension(noInsertOptions, protodb.E_Pdb, &protodb.PDBField{NoInsert: true})
+	fdp := &descriptorpb.FileDescriptorProto{
+		Syntax:  strPtr("proto3"),
+		Name:    strPtr("crud_empty_insert_test.proto"),
+		Package: strPtr("test"),
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: strPtr("EmptyInsert"),
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name: strPtr("value"), Number: int32Ptr(1),
+				Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:  descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), Options: noInsertOptions,
+			}},
+		}},
 	}
-	if _, _, err := dbBuildSqlUpdate(msg, 1, "", "User", desc, desc.Fields(), sqldb.Postgres, false); err == nil {
-		t.Fatal("expected empty update error")
+	fd, err := protodesc.NewFile(fdp, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, _, err := dbBuildSqlUpdatePartial(msg, []string{"id"}, "", "User", desc, desc.Fields(), sqldb.Postgres, false); err == nil {
-		t.Fatal("expected empty partial update error")
+	emptyDesc := fd.Messages().ByName("EmptyInsert")
+	_, _, err = dbBuildSqlInsert(dynamicpb.NewMessage(emptyDesc), 0, "", "EmptyInsert", emptyDesc, emptyDesc.Fields(), sqldb.Postgres, false)
+	if err == nil || err.Error() != "no field need insert" {
+		t.Fatalf("empty insert error = %v, want no field need insert", err)
+	}
+	if _, _, err := dbBuildSqlUpdate(msg, 1, "", "User", desc, desc.Fields(), sqldb.Postgres, false); err == nil || err.Error() != "no field need update" {
+		t.Fatalf("empty update error = %v, want no field need update", err)
+	}
+	if _, _, err := dbBuildSqlUpdatePartial(msg, []string{"id"}, "", "User", desc, desc.Fields(), sqldb.Postgres, false); err == nil || err.Error() != "no field need update" {
+		t.Fatalf("empty partial update error = %v, want no field need update", err)
 	}
 }
 
@@ -175,6 +196,42 @@ func TestMysqlPopulateInsertPrimaryKeyRejectsInt32Overflow(t *testing.T) {
 	}
 	if msg.ProtoReflect().Has(desc.Fields().ByName("id")) {
 		t.Fatal("overflow mutated the message")
+	}
+}
+
+func TestMysqlPopulateInsertPrimaryKeyRejectsUint32OverflowAndNegativeID(t *testing.T) {
+	idOptions := &descriptorpb.FieldOptions{}
+	proto.SetExtension(idOptions, protodb.E_Pdb, &protodb.PDBField{Primary: true, NoInsert: true})
+	file := &descriptorpb.FileDescriptorProto{
+		Syntax:  strPtr("proto3"),
+		Name:    strPtr("crud_mysql_uint32_test.proto"),
+		Package: strPtr("test"),
+		MessageType: []*descriptorpb.DescriptorProto{{
+			Name: strPtr("UnsignedKey"),
+			Field: []*descriptorpb.FieldDescriptorProto{{
+				Name: strPtr("id"), Number: int32Ptr(1),
+				Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:  descriptorpb.FieldDescriptorProto_TYPE_UINT32.Enum(), Options: idOptions,
+			}},
+		}},
+	}
+	fd, err := protodesc.NewFile(file, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc := fd.Messages().ByName("UnsignedKey")
+	idField := desc.Fields().ByName("id")
+
+	for _, lastInsertID := range []int64{1 << 32, -1} {
+		t.Run(strconv.FormatInt(lastInsertID, 10), func(t *testing.T) {
+			msg := dynamicpb.NewMessage(desc)
+			if err := mysqlPopulateInsertPrimaryKey(msg, desc, desc.Fields(), sqlmock.NewResult(lastInsertID, 1)); err == nil {
+				t.Fatalf("expected error for LastInsertId %d", lastInsertID)
+			}
+			if msg.ProtoReflect().Has(idField) {
+				t.Fatalf("failed conversion mutated message for LastInsertId %d", lastInsertID)
+			}
+		})
 	}
 }
 

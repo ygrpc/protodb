@@ -149,14 +149,36 @@ func TestTableQueryBuildSql_OffsetWithoutLimitGetsDialectLimit(t *testing.T) {
 func TestBuildWhere2Condition_MysqlHasKeyUsesQuotedJSONPath(t *testing.T) {
 	msgDesc := (&protodb.TableQueryReq{}).ProtoReflect().Descriptor()
 	whereField := msgDesc.Fields().ByName("Where")
-	cond, args, _, err := buildWhere2Condition(sqldb.Mysql, protosql.SQL_QUESTION, 1, whereField, protodb.WhereOperator_WOP_HAS_KEY, `a b"key`)
+	cond, args, _, err := buildWhere2Condition(sqldb.Mysql, protosql.SQL_QUESTION, 1, whereField, protodb.WhereOperator_WOP_HAS_KEY, `a b\"key`)
 	if err != nil {
 		t.Fatalf("buildWhere2Condition: %v", err)
 	}
-	if !strings.Contains(cond, `CONCAT('$."', REPLACE(?, '"', CONCAT(CHAR(92), '"')), '"'))`) {
+	if !strings.Contains(cond, `CONCAT('$."', REPLACE(REPLACE(?, CHAR(92), CONCAT(CHAR(92), CHAR(92))), '"', CONCAT(CHAR(92), '"')), '"'))`) {
 		t.Fatalf("unexpected MySQL JSON path condition: %s", cond)
 	}
-	if len(args) != 1 || args[0] != `a b"key` {
+	if len(args) != 1 || args[0] != `a b\"key` {
 		t.Fatalf("unexpected args: %#v", args)
+	}
+}
+
+func TestSetProtoMsgField_PGArrayNullMapsToScalarZeroValue(t *testing.T) {
+	msgDesc, u64Field, strsField, _, _ := buildTestArrayDescriptors(t)
+
+	msgU64 := dynamicpb.NewMessage(msgDesc)
+	if err := SetProtoMsgField(msgU64, u64Field, `{1,NULL,3}`); err != nil {
+		t.Fatalf("SetProtoMsgField uint64 PG array with NULL: %v", err)
+	}
+	u64List := msgU64.ProtoReflect().Get(u64Field).List()
+	if u64List.Len() != 3 || u64List.Get(0).Uint() != 1 || u64List.Get(1).Uint() != 0 || u64List.Get(2).Uint() != 3 {
+		t.Fatalf("unexpected uint64 list: %#v", u64List)
+	}
+
+	msgStr := dynamicpb.NewMessage(msgDesc)
+	if err := SetProtoMsgField(msgStr, strsField, `{"NULL",NULL,"a"}`); err != nil {
+		t.Fatalf("SetProtoMsgField string PG array with NULL: %v", err)
+	}
+	strList := msgStr.ProtoReflect().Get(strsField).List()
+	if strList.Len() != 3 || strList.Get(0).String() != "NULL" || strList.Get(1).String() != "" || strList.Get(2).String() != "a" {
+		t.Fatalf("unexpected string list: %#v", strList)
 	}
 }

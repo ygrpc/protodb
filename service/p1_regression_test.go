@@ -2,6 +2,7 @@ package service
 
 import (
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,6 +11,31 @@ import (
 	"github.com/ygrpc/protodb/sqldb"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestHandleCrudRejectsNilRequestAndUnsupportedResultType(t *testing.T) {
+	if _, err := HandleCrud(nil, nil, nil, nil, nil); err == nil {
+		t.Fatal("HandleCrud should reject nil request")
+	}
+	_, _, err := executeCrud(nil, nil, &protodb.CrudReq{
+		Code:       protodb.CrudReqCode_INSERT,
+		ResultType: protodb.CrudResultType_OldMsgAndNewMsg,
+	}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("executeCrud error = %v, want unsupported result type", err)
+	}
+}
+
+func TestHandleQueryRejectsNilInputs(t *testing.T) {
+	if err := HandleQuery(nil, nil, nil, nil, nil); err == nil {
+		t.Fatal("HandleQuery should reject nil request")
+	}
+	if err := HandleQuery(nil, nil, &protodb.QueryReq{}, nil, nil); err == nil {
+		t.Fatal("HandleQuery should reject nil database resolver")
+	}
+	if err := HandleQuery(nil, nil, &protodb.QueryReq{}, func(http.Header, string, string, bool) (sqldb.DB, error) { return nil, nil }, nil); err == nil {
+		t.Fatal("HandleQuery should reject nil response sender")
+	}
+}
 
 func TestTruncateUTF8BytesDoesNotSplitRune(t *testing.T) {
 	got := truncateUTF8Bytes("ab中文cd", 5)
