@@ -95,7 +95,7 @@ func dbInsertReturn(db sqldb.DB, msg proto.Message, msgLastFieldNo int32, dbsche
 
 	returnMsg = msg.ProtoReflect().New().Interface()
 
-	msgFieldsMap := pdbutil.BuildMsgFieldsMap(nil, msgDesc.Fields(), true)
+	msgFieldsMap := pdbutil.GetMessageSchema(msgDesc).AllFieldsLower
 
 	err = dbScan2ProtoMsgForDB(db, rows, returnMsg, nil, msgFieldsMap)
 
@@ -148,27 +148,22 @@ func dbBuildSqlInsert(msgobj proto.Message, msgLastFieldNo int32, dbschema strin
 	firstCoumn := true
 	columntCount := 0
 
-	for fi := 0; fi < msgFieldDescs.Len(); fi++ {
-		field := msgFieldDescs.Get(fi)
-
-		fieldPdb, _ := pdbutil.GetPDB(field)
-
-		if !fieldPdb.NeedInInsert() {
-			continue
-		}
+	schema := pdbutil.GetMessageSchema(msgDesc)
+	for _, fieldMeta := range schema.InsertFields {
+		field := fieldMeta.Field
+		fieldPdb := fieldMeta.PDB
+		fieldName := fieldMeta.Name
 
 		if msgLastFieldNo > 0 {
-			if int32(field.Number()) > msgLastFieldNo {
+			if fieldMeta.Number > msgLastFieldNo {
 				if fieldPdb.DefaultValue != "" {
 					continue
-				} else if fieldPdb.IsNotNull() || (!fieldPdb.IsReference() && !fieldPdb.IsZeroAsNull()) {
-					err = fmt.Errorf("field %s.%s is not set and has no default value", msgDesc.Name(), string(field.Name()))
+				} else if fieldMeta.IsNotNull || (!fieldMeta.IsReference && !fieldMeta.IsZeroAsNull) {
+					err = fmt.Errorf("field %s.%s is not set and has no default value", msgDesc.Name(), fieldName)
 					return "", nil, err
 				}
 			}
 		}
-
-		fieldName := string(field.Name())
 
 		val, err := getSQLFieldValue(msgobj, field)
 		if err != nil {
@@ -185,11 +180,10 @@ func dbBuildSqlInsert(msgobj proto.Message, msgLastFieldNo int32, dbschema strin
 		sb.WriteString(fieldName)
 		isValZero := pdbutil.IsZeroValue(val)
 		hasSetDefaultValue := false
-		_, hasDefaultValue := fieldPdb.HasDefaultValue()
-		if !fieldPdb.IsNotNull() && (fieldPdb.IsReference() || fieldPdb.IsZeroAsNull()) && isValZero {
+		if !fieldMeta.IsNotNull && (fieldMeta.IsReference || fieldMeta.IsZeroAsNull) && isValZero {
 			val = pdbutil.NullValue
 			hasSetDefaultValue = true
-		} else if isValZero && hasDefaultValue {
+		} else if isValZero && fieldMeta.HasDefaultValue {
 			val = fieldPdb.DefaultValue2SQLArgs()
 			hasSetDefaultValue = true
 		}

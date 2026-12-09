@@ -101,7 +101,7 @@ func dbUpdatePartialReturnNew(db sqldb.DB, msg proto.Message, updateFields []str
 
 	returnMsg = msg.ProtoReflect().New().Interface()
 
-	msgFieldsMap := pdbutil.BuildMsgFieldsMap(nil, msgDesc.Fields(), true)
+	msgFieldsMap := pdbutil.GetMessageSchema(msgDesc).AllFieldsLower
 
 	err = dbScan2ProtoMsgForDB(db, rows, returnMsg, nil, msgFieldsMap)
 
@@ -166,7 +166,7 @@ func dbUpdatePartialReturnOldAndNew(db sqldb.DB, msg proto.Message, updateFields
 	oldMsg = msg.ProtoReflect().New().Interface()
 	newMsg = msg.ProtoReflect().New().Interface()
 
-	msgFieldsMap := pdbutil.BuildMsgFieldsMap(nil, msgDesc.Fields(), true)
+	msgFieldsMap := pdbutil.GetMessageSchema(msgDesc).AllFieldsLower
 
 	err = dbScan2ProtoMsgPairForDB(db, rows, oldMsg, newMsg, nil, msgFieldsMap)
 
@@ -187,18 +187,20 @@ func dbBuildSqlUpdatePartial(msgobj proto.Message, updateFields []string, dbsche
 
 	sb.WriteString(protosql.SQL_SET)
 
-	valFieldNames := make([]string, 0)
+	schema := pdbutil.GetMessageSchema(msgDesc)
+	primaryKeys := schema.PrimaryKeys
+	primaryKeyFieldNames := schema.PrimaryKeyMap
 
-	firstPlaceholder := true
-	sqlParaNo := 1
-	placeholder := dbdialect.Placeholder()
-	primaryKeyFieldNames := pdbutil.GetPrimaryKeyFieldDescs(msgDesc, msgFieldDescs, false)
-
-	if len(primaryKeyFieldNames) == 0 {
+	if len(primaryKeys) == 0 {
 		return "", nil, fmt.Errorf("no primary key field")
 	}
 
-	updateFieldsMap := make(map[string]bool)
+	valFieldNames := make([]string, 0, len(updateFields))
+	firstPlaceholder := true
+	sqlParaNo := 1
+	placeholder := dbdialect.Placeholder()
+
+	updateFieldsMap := make(map[string]bool, len(updateFields))
 	for _, fieldName := range updateFields {
 		updateFieldsMap[fieldName] = true
 	}
@@ -280,14 +282,14 @@ func dbBuildSqlUpdatePartial(msgobj proto.Message, updateFields []string, dbsche
 
 	firstPlaceholder = true
 
-	for fieldName, fieldDesc := range primaryKeyFieldNames {
+	for _, pk := range primaryKeys {
 		if firstPlaceholder {
 			firstPlaceholder = false
 		} else {
 			sb.WriteString(protosql.SQL_AND)
 		}
 
-		sb.WriteString(fieldName)
+		sb.WriteString(pk.Name)
 		sb.WriteString(protosql.SQL_EQUEAL)
 
 		if placeholder == protosql.SQL_QUESTION {
@@ -298,7 +300,7 @@ func dbBuildSqlUpdatePartial(msgobj proto.Message, updateFields []string, dbsche
 			sqlParaNo++
 		}
 
-		val, err := getSQLFieldValue(msgobj, fieldDesc)
+		val, err := getSQLFieldValue(msgobj, pk.Field)
 		if err != nil {
 			return "", nil, err
 		}
@@ -326,9 +328,11 @@ func dbBuildSqlUpdatePartialOldAndNew(msgobj proto.Message, updateFields []strin
 	dbtableName := sqldb.BuildDbTableName(tableName, dbschema, dbdialect)
 
 	placeholder := dbdialect.Placeholder()
-	primaryKeyFieldNames := pdbutil.GetPrimaryKeyFieldDescs(msgDesc, msgFieldDescs, false)
+	schema := pdbutil.GetMessageSchema(msgDesc)
+	primaryKeys := schema.PrimaryKeys
+	primaryKeyFieldNames := schema.PrimaryKeyMap
 
-	if len(primaryKeyFieldNames) == 0 {
+	if len(primaryKeys) == 0 {
 		return "", nil, fmt.Errorf("no primary key field")
 	}
 
@@ -340,14 +344,14 @@ func dbBuildSqlUpdatePartialOldAndNew(msgobj proto.Message, updateFields []strin
 	firstPlaceholder := true
 	sqlParaNo := 1
 
-	for fieldName, fieldDesc := range primaryKeyFieldNames {
+	for _, pk := range primaryKeys {
 		if firstPlaceholder {
 			firstPlaceholder = false
 		} else {
 			sb.WriteString(protosql.SQL_AND)
 		}
 
-		sb.WriteString(fieldName)
+		sb.WriteString(pk.Name)
 		sb.WriteString(protosql.SQL_EQUEAL)
 
 		if placeholder == protosql.SQL_QUESTION {
@@ -358,7 +362,7 @@ func dbBuildSqlUpdatePartialOldAndNew(msgobj proto.Message, updateFields []strin
 			sqlParaNo++
 		}
 
-		val, err := getSQLFieldValue(msgobj, fieldDesc)
+		val, err := getSQLFieldValue(msgobj, pk.Field)
 		if err != nil {
 			return "", nil, err
 		}
@@ -451,7 +455,7 @@ func dbBuildSqlUpdatePartialOldAndNew(msgobj proto.Message, updateFields []strin
 	sb.WriteString(protosql.SQL_WHERE)
 
 	firstPlaceholder = true
-	for fieldName := range primaryKeyFieldNames {
+	for _, pk := range primaryKeys {
 		if firstPlaceholder {
 			firstPlaceholder = false
 		} else {
@@ -459,10 +463,10 @@ func dbBuildSqlUpdatePartialOldAndNew(msgobj proto.Message, updateFields []strin
 		}
 
 		sb.WriteString(" new.")
-		sb.WriteString(fieldName)
+		sb.WriteString(pk.Name)
 		sb.WriteString(protosql.SQL_EQUEAL)
 		sb.WriteString("old.")
-		sb.WriteString(fieldName)
+		sb.WriteString(pk.Name)
 	}
 
 	sb.WriteString(" RETURNING old.*,new.* ;")
@@ -479,9 +483,11 @@ func dbBuildSqlUpdatePartialOldAndNewNative(msgobj proto.Message, updateFields [
 	dbtableName := sqldb.BuildDbTableName(tableName, dbschema, dbdialect)
 
 	placeholder := dbdialect.Placeholder()
-	primaryKeyFieldNames := pdbutil.GetPrimaryKeyFieldDescs(msgDesc, msgFieldDescs, false)
+	schema := pdbutil.GetMessageSchema(msgDesc)
+	primaryKeys := schema.PrimaryKeys
+	primaryKeyFieldNames := schema.PrimaryKeyMap
 
-	if len(primaryKeyFieldNames) == 0 {
+	if len(primaryKeys) == 0 {
 		return "", nil, fmt.Errorf("no primary key field")
 	}
 
@@ -568,13 +574,13 @@ func dbBuildSqlUpdatePartialOldAndNewNative(msgobj proto.Message, updateFields [
 	// WHERE clause by primary keys; append PK values after SET values
 	sb.WriteString(protosql.SQL_WHERE)
 	firstPlaceholder = true
-	for fieldName, fieldDesc := range primaryKeyFieldNames {
+	for _, pk := range primaryKeys {
 		if firstPlaceholder {
 			firstPlaceholder = false
 		} else {
 			sb.WriteString(protosql.SQL_AND)
 		}
-		sb.WriteString(fieldName)
+		sb.WriteString(pk.Name)
 		sb.WriteString(protosql.SQL_EQUEAL)
 		if placeholder == protosql.SQL_QUESTION {
 			sb.WriteString(string(protosql.SQL_QUESTION))
@@ -584,7 +590,7 @@ func dbBuildSqlUpdatePartialOldAndNewNative(msgobj proto.Message, updateFields [
 			sqlParaNo++
 		}
 
-		val, err := getSQLFieldValue(msgobj, fieldDesc)
+		val, err := getSQLFieldValue(msgobj, pk.Field)
 		if err != nil {
 			return "", nil, err
 		}

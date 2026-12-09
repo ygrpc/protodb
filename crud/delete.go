@@ -117,13 +117,15 @@ func dbBuildSqlDelete(msgobj proto.Message, dbschema string, tableName string,
 	firstPlaceholder := true
 	sqlParaNo := 1
 	placeholder := dbdialect.Placeholder()
-	primaryKeyFieldNames := pdbutil.GetPrimaryKeyFieldDescs(msgDesc, msgFieldDescs, false)
+	schema := pdbutil.GetMessageSchema(msgDesc)
+	primaryKeys := schema.PrimaryKeys
 
-	if len(primaryKeyFieldNames) == 0 {
+	if len(primaryKeys) == 0 {
 		return "", nil, fmt.Errorf("no primary key field found for table %s", tableName)
 	}
 
-	for _, fieldDesc := range primaryKeyFieldNames {
+	for _, pk := range primaryKeys {
+		fieldDesc := pk.Field
 		if firstPlaceholder {
 			firstPlaceholder = false
 		} else {

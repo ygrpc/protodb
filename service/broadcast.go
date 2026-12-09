@@ -1,10 +1,12 @@
 package service
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"reflect"
 	"runtime/debug"
+	"sync"
 	"sync/atomic"
 
 	"github.com/puzpuzpuz/xsync/v4"
@@ -23,11 +25,21 @@ type crudBroadcastRegistration struct {
 	fn TfnCrudBroadcastHandler
 }
 
+const defaultBroadcastAsyncConcurrency = 128
+
 type TcrudBroadcaster struct {
 	// msgName => registrations
 	fnCrudBroadcastMap *xsync.Map[string, []crudBroadcastRegistration]
 	// crudCode => {msgName => registrations}
 	fnCrudBroadcastByCodeMap *xsync.Map[protodb.CrudReqCode, *xsync.Map[string, []crudBroadcastRegistration]]
+
+	asyncMu           sync.RWMutex
+	asyncConfigured   bool
+	asyncDropWhenFull bool
+	asyncClosed       bool
+	asyncClosedCh     chan struct{}
+	asyncSem          chan struct{}
+	asyncWG           sync.WaitGroup
 }
 
 type crudBroadcastEvent struct {
@@ -166,6 +178,9 @@ func (this *TcrudBroadcaster) Broadcast(meta http.Header, db sqldb.DB, req *prot
 
 // BroadcastAsync snapshots mutable event data before invoking handlers in a goroutine.
 func (this *TcrudBroadcaster) BroadcastAsync(meta http.Header, db sqldb.DB, req *protodb.CrudReq, reqMsg proto.Message, respMsg proto.Message) {
+	if this.isAsyncClosed() {
+		return
+	}
 	fns := this.crudBroadcastHandlers(req)
 	if len(fns) == 0 {
 		return
@@ -175,13 +190,145 @@ func (this *TcrudBroadcaster) BroadcastAsync(meta http.Header, db sqldb.DB, req 
 	this.broadcastEventsAsync([]crudBroadcastEvent{event})
 }
 
-// broadcastEventsAsync invokes snapshotted events in order in one goroutine.
+// SetAsyncConcurrency configures the maximum number of concurrent async broadcast goroutines.
+// Configure it before the first async broadcast; later calls are ignored. A limit <= 0
+// disables concurrency bounding; the default is 128.
+func (this *TcrudBroadcaster) SetAsyncConcurrency(limit int) {
+	this.asyncMu.Lock()
+	defer this.asyncMu.Unlock()
+	if this.asyncClosedCh != nil {
+		log.Printf("cannot change CRUD broadcast async concurrency after broadcasts have started")
+		return
+	}
+	this.asyncConfigured = true
+	if limit <= 0 {
+		this.asyncSem = nil
+		return
+	}
+	this.asyncSem = make(chan struct{}, limit)
+}
+
+// SetAsyncDropWhenFull controls overflow behavior when async concurrency is saturated.
+// When false (default), callers wait for a slot (unblocked immediately on Shutdown).
+// When true, new async broadcasts are dropped immediately with a log warning instead of blocking.
+func (this *TcrudBroadcaster) SetAsyncDropWhenFull(drop bool) {
+	this.asyncMu.Lock()
+	this.asyncDropWhenFull = drop
+	this.asyncMu.Unlock()
+}
+
+func (this *TcrudBroadcaster) isAsyncClosed() bool {
+	this.asyncMu.RLock()
+	closed := this.asyncClosed
+	this.asyncMu.RUnlock()
+	return closed
+}
+
+func (this *TcrudBroadcaster) acquireAsyncSubmit() (sem chan struct{}, closedCh <-chan struct{}, dropWhenFull bool, ok bool) {
+	this.asyncMu.RLock()
+	if this.asyncClosed {
+		this.asyncMu.RUnlock()
+		return nil, nil, false, false
+	}
+	if this.asyncConfigured && this.asyncClosedCh != nil {
+		sem = this.asyncSem
+		closedCh = this.asyncClosedCh
+		dropWhenFull = this.asyncDropWhenFull
+		this.asyncWG.Add(1)
+		this.asyncMu.RUnlock()
+		return sem, closedCh, dropWhenFull, true
+	}
+	this.asyncMu.RUnlock()
+
+	this.asyncMu.Lock()
+	if this.asyncClosed {
+		this.asyncMu.Unlock()
+		return nil, nil, false, false
+	}
+	if !this.asyncConfigured {
+		this.asyncConfigured = true
+		this.asyncSem = make(chan struct{}, defaultBroadcastAsyncConcurrency)
+	}
+	if this.asyncClosedCh == nil {
+		this.asyncClosedCh = make(chan struct{})
+	}
+	sem = this.asyncSem
+	closedCh = this.asyncClosedCh
+	dropWhenFull = this.asyncDropWhenFull
+	this.asyncWG.Add(1)
+	this.asyncMu.Unlock()
+	return sem, closedCh, dropWhenFull, true
+}
+
+// Wait blocks until all currently tracked async broadcasts complete.
+// Callers must not invoke BroadcastAsync concurrently with Wait; use Shutdown for graceful draining.
+func (this *TcrudBroadcaster) Wait() {
+	this.asyncWG.Wait()
+}
+
+// Shutdown stops accepting new async broadcasts, unblocks any callers waiting on the
+// concurrency semaphore, and waits for in-flight async broadcasts to drain or returns ctx.Err().
+func (this *TcrudBroadcaster) Shutdown(ctx context.Context) error {
+	this.asyncMu.Lock()
+	if !this.asyncClosed {
+		this.asyncClosed = true
+		if this.asyncClosedCh == nil {
+			this.asyncClosedCh = make(chan struct{})
+		}
+		close(this.asyncClosedCh)
+	}
+	this.asyncMu.Unlock()
+
+	if ctx == nil {
+		this.asyncWG.Wait()
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		this.asyncWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// broadcastEventsAsync invokes snapshotted events in order in one bounded goroutine.
 func (this *TcrudBroadcaster) broadcastEventsAsync(events []crudBroadcastEvent) {
 	if len(events) == 0 {
 		return
 	}
 
+	sem, closedCh, dropWhenFull, ok := this.acquireAsyncSubmit()
+	if !ok {
+		return
+	}
+	if sem != nil {
+		if dropWhenFull {
+			select {
+			case sem <- struct{}{}:
+			default:
+				this.asyncWG.Done()
+				log.Printf("crud broadcast async concurrency full, dropping %d event(s)", len(events))
+				return
+			}
+		} else {
+			select {
+			case sem <- struct{}{}:
+			case <-closedCh:
+				this.asyncWG.Done()
+				return
+			}
+		}
+	}
 	go func() {
+		defer this.asyncWG.Done()
+		if sem != nil {
+			defer func() { <-sem }()
+		}
 		for _, event := range events {
 			broadcastCrudReq(event.handlers, event.meta, event.db, event.req, event.reqMsg, event.respMsg)
 		}

@@ -64,7 +64,7 @@ func dbSelectOne(db sqldb.DB, msg proto.Message, keyColumns []string, resultColu
 	returnMsg = msg.ProtoReflect().New().Interface()
 
 	if len(resultColumns) == 0 || (len(resultColumns) == 1 && resultColumns[0] == "*") {
-		msgFieldsMap := pdbutil.BuildMsgFieldsMap(nil, msgDesc.Fields(), true)
+		msgFieldsMap := pdbutil.GetMessageSchema(msgDesc).AllFieldsLower
 		err = dbScan2ProtoMsgForDB(db, rows, returnMsg, nil, msgFieldsMap)
 	} else {
 		msgFieldsMap := pdbutil.BuildMsgFieldsMap(resultColumns, msgDesc.Fields(), true)
@@ -101,11 +101,11 @@ func dbBuildSqlSelectOne(msg proto.Message, keyColumns []string, resultColumns [
 
 	sb.WriteString(protosql.SQL_WHERE)
 
+	schema := pdbutil.GetMessageSchema(msgDesc)
 	if len(keyColumns) == 0 {
-		primaryKeyFieldNames := pdbutil.GetPrimaryKeyFieldDescs(msgDesc, msgFieldDescs, false)
-		keyColumns = make([]string, 0, len(primaryKeyFieldNames))
-		for fieldName := range primaryKeyFieldNames {
-			keyColumns = append(keyColumns, fieldName)
+		keyColumns = make([]string, 0, len(schema.PrimaryKeys))
+		for _, pk := range schema.PrimaryKeys {
+			keyColumns = append(keyColumns, pk.Name)
 		}
 
 		if len(keyColumns) == 0 {
@@ -113,9 +113,8 @@ func dbBuildSqlSelectOne(msg proto.Message, keyColumns []string, resultColumns [
 		}
 	} else {
 		if limitPkUk {
-			primaryOrUniqueKeyFieldNames := pdbutil.GetPrimaryKeyOrUniqueFieldDescs(msgDesc, msgFieldDescs, false)
 			matchedConstraint := false
-			for _, constraint := range primaryOrUniqueKeyFieldNames {
+			for _, constraint := range schema.UniqueConstraints {
 				if keyColumnsMatchConstraint(keyColumns, constraint) {
 					matchedConstraint = true
 					break

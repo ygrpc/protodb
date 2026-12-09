@@ -15,26 +15,41 @@ import (
 
 // fieldIndexCache avoids repeating reflect's name lookup for every row/field.
 // Struct types are immutable, so cached indexes remain valid for the process lifetime.
-var fieldIndexCache = xsync.NewMap[fieldLookupKey, []int]()
+var fieldIndexCache = xsync.NewMap[fieldLookupKey, cachedFieldMeta]()
 
 type fieldLookupKey struct {
 	t    reflect.Type
 	name string
 }
 
-func cachedField(v reflect.Value, name string) reflect.Value {
-	t := v.Type()
+type cachedFieldMeta struct {
+	index      []int
+	exportable bool
+}
+
+func lookupCachedFieldMeta(t reflect.Type, name string) (cachedFieldMeta, bool) {
 	key := fieldLookupKey{t: t, name: name}
-	if index, ok := fieldIndexCache.Load(key); ok {
-		return v.FieldByIndex(index)
+	if meta, ok := fieldIndexCache.Load(key); ok {
+		return meta, len(meta.index) > 0
 	}
 	field, ok := t.FieldByName(name)
 	if !ok {
+		return cachedFieldMeta{}, false
+	}
+	meta := cachedFieldMeta{
+		index:      append([]int(nil), field.Index...),
+		exportable: IsExportableField(field),
+	}
+	fieldIndexCache.Store(key, meta)
+	return meta, true
+}
+
+func cachedField(v reflect.Value, name string) reflect.Value {
+	meta, ok := lookupCachedFieldMeta(v.Type(), name)
+	if !ok {
 		return reflect.Value{}
 	}
-	index := append([]int(nil), field.Index...)
-	fieldIndexCache.Store(key, index)
-	return v.FieldByIndex(index)
+	return v.FieldByIndex(meta.index)
 }
 
 var WarnInt2StrInSetField = true
@@ -600,13 +615,8 @@ func HasField(obj interface{}, name string) (bool, error) {
 	}
 
 	objValue := ReflectValue(obj)
-	objType := objValue.Type()
-	fieldValue := cachedField(objValue, name)
-	if !fieldValue.IsValid() {
-		return false, nil
-	}
-	field, ok := objType.FieldByName(name)
-	if !ok || !IsExportableField(field) {
+	meta, ok := lookupCachedFieldMeta(objValue.Type(), name)
+	if !ok || !meta.exportable {
 		return false, nil
 	}
 

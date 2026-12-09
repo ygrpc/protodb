@@ -98,16 +98,20 @@ func (e *TransactionalCrudExecutor) HandleCrud(
 	}
 
 	if crudRequestIsBroadcastWrite(req) {
-		event := snapshotCrudBroadcastEvent(
-			meta,
-			e.broadcastDB,
-			req,
-			requestMessage,
-			resp,
-		)
-		// Keep the execution-time recipients; Commit only controls delivery timing.
-		event.handlers = GlobalCrudBroadcaster.crudBroadcastHandlers(event.req)
-		e.pending = append(e.pending, event)
+		// Short-circuit before cloning headers and protobuf messages when no listener is registered.
+		handlers := GlobalCrudBroadcaster.crudBroadcastHandlers(req)
+		if len(handlers) > 0 {
+			event := snapshotCrudBroadcastEvent(
+				meta,
+				e.broadcastDB,
+				req,
+				requestMessage,
+				resp,
+			)
+			// Keep the execution-time recipients; Commit only controls delivery timing.
+			event.handlers = handlers
+			e.pending = append(e.pending, event)
+		}
 	}
 
 	return resp, nil

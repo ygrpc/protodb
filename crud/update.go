@@ -108,7 +108,7 @@ func dbUpdateReturnNew(db sqldb.DB, msg proto.Message, msgLastFieldNo int32, dbs
 
 	newMsg = msg.ProtoReflect().New().Interface()
 
-	msgFieldsMap := pdbutil.BuildMsgFieldsMap(nil, msgDesc.Fields(), true)
+	msgFieldsMap := pdbutil.GetMessageSchema(msgDesc).AllFieldsLower
 
 	err = dbScan2ProtoMsgForDB(db, rows, newMsg, nil, msgFieldsMap)
 
@@ -122,37 +122,23 @@ func dbBuildSqlUpdate(msgobj proto.Message, msgLastFieldNo int32, dbschema strin
 	dbdialect sqldb.TDBDialect, returnUpdated bool,
 ) (sqlStr string, sqlVals []interface{}, err error) {
 	dbtableName := sqldb.BuildDbTableName(tableName, dbschema, dbdialect)
-	valFieldNames := make([]string, 0, msgFieldDescs.Len())
+	schema := pdbutil.GetMessageSchema(msgDesc)
+	primaryKeys := schema.PrimaryKeys
 
-	placeholder := dbdialect.Placeholder()
-	primaryKeyFieldNames := pdbutil.GetPrimaryKeyFieldDescs(msgDesc, msgFieldDescs, false)
-
-	if len(primaryKeyFieldNames) == 0 {
+	if len(primaryKeys) == 0 {
 		return "", nil, fmt.Errorf("no primary key field")
 	}
 
-	for fi := 0; fi < msgFieldDescs.Len(); fi++ {
-		field := msgFieldDescs.Get(fi)
+	valFieldNames := make([]string, 0, len(schema.UpdateFields))
+	placeholder := dbdialect.Placeholder()
 
-		fieldName := string(field.Name())
-
-		if _, ok := primaryKeyFieldNames[fieldName]; ok {
-			// primary key field, skip
+	for _, fieldMeta := range schema.UpdateFields {
+		if msgLastFieldNo > 0 && fieldMeta.Number > msgLastFieldNo {
 			continue
 		}
 
-		fieldPdb, _ := pdbutil.GetPDB(field)
-
-		if !fieldPdb.NeedInUpdate() {
-			continue
-		}
-
-		if msgLastFieldNo > 0 {
-			if int32(field.Number()) > msgLastFieldNo {
-				continue
-			}
-		}
-
+		field := fieldMeta.Field
+		fieldName := fieldMeta.Name
 		valFieldNames = append(valFieldNames, fieldName)
 
 		val, err := getSQLFieldValue(msgobj, field)
@@ -162,13 +148,12 @@ func dbBuildSqlUpdate(msgobj proto.Message, msgLastFieldNo int32, dbschema strin
 		}
 
 		isValZero := pdbutil.IsZeroValue(val)
-		_, hasDefaultValue := fieldPdb.HasDefaultValue()
 		hasSetDefaultValue := false
-		if !fieldPdb.IsNotNull() && (fieldPdb.IsReference() || fieldPdb.IsZeroAsNull()) && isValZero {
+		if !fieldMeta.IsNotNull && (fieldMeta.IsReference || fieldMeta.IsZeroAsNull) && isValZero {
 			val = pdbutil.NullValue
 			hasSetDefaultValue = true
-		} else if isValZero && hasDefaultValue {
-			val = fieldPdb.DefaultValue2SQLArgs()
+		} else if isValZero && fieldMeta.HasDefaultValue {
+			val = fieldMeta.PDB.DefaultValue2SQLArgs()
 			hasSetDefaultValue = true
 		}
 		if !hasSetDefaultValue {
@@ -188,7 +173,7 @@ func dbBuildSqlUpdate(msgobj proto.Message, msgLastFieldNo int32, dbschema strin
 	returningUpdated := returnUpdated && mysqlSupportsReturning(dbdialect)
 
 	sb := strings.Builder{}
-	sb.Grow(dbBuildSqlUpdateCap(dbtableName, valFieldNames, primaryKeyFieldNames, placeholder, returningUpdated))
+	sb.Grow(dbBuildSqlUpdateCap(dbtableName, valFieldNames, primaryKeys, placeholder, returningUpdated))
 	sb.WriteString(protosql.SQL_UPDATE)
 	sb.WriteString(dbtableName)
 	sb.WriteString(protosql.SQL_SET)
@@ -219,14 +204,14 @@ func dbBuildSqlUpdate(msgobj proto.Message, msgLastFieldNo int32, dbschema strin
 
 	firstPlaceholder = true
 
-	for fieldName, fieldDesc := range primaryKeyFieldNames {
+	for _, pk := range primaryKeys {
 		if firstPlaceholder {
 			firstPlaceholder = false
 		} else {
 			sb.WriteString(protosql.SQL_AND)
 		}
 
-		sb.WriteString(fieldName)
+		sb.WriteString(pk.Name)
 		sb.WriteString(protosql.SQL_EQUEAL)
 
 		if placeholder == protosql.SQL_QUESTION {
@@ -237,7 +222,7 @@ func dbBuildSqlUpdate(msgobj proto.Message, msgLastFieldNo int32, dbschema strin
 			sqlParaNo++
 		}
 
-		val, err := getSQLFieldValue(msgobj, fieldDesc)
+		val, err := getSQLFieldValue(msgobj, pk.Field)
 		if err != nil {
 			return "", nil, err
 		}
@@ -254,7 +239,7 @@ func dbBuildSqlUpdate(msgobj proto.Message, msgLastFieldNo int32, dbschema strin
 	return sqlStr, sqlVals, nil
 }
 
-func dbBuildSqlUpdateCap(dbtableName string, valFieldNames []string, primaryKeyFieldNames map[string]protoreflect.FieldDescriptor, placeholder protosql.SQLPlaceholder, returningUpdated bool) int {
+func dbBuildSqlUpdateCap(dbtableName string, valFieldNames []string, primaryKeys []pdbutil.FieldMeta, placeholder protosql.SQLPlaceholder, returningUpdated bool) int {
 	capacity := len(protosql.SQL_UPDATE) + len(dbtableName) + len(protosql.SQL_SET)
 	sqlParaNo := 1
 
@@ -269,16 +254,14 @@ func dbBuildSqlUpdateCap(dbtableName string, valFieldNames []string, primaryKeyF
 	}
 
 	capacity += len(protosql.SQL_WHERE)
-	i := 0
-	for fieldName := range primaryKeyFieldNames {
+	for i, pk := range primaryKeys {
 		if i > 0 {
 			capacity += len(protosql.SQL_AND)
 		}
-		capacity += len(fieldName) + len(protosql.SQL_EQUEAL) + sqlPlaceholderCap(placeholder, sqlParaNo)
+		capacity += len(pk.Name) + len(protosql.SQL_EQUEAL) + sqlPlaceholderCap(placeholder, sqlParaNo)
 		if placeholder != protosql.SQL_QUESTION {
 			sqlParaNo++
 		}
-		i++
 	}
 
 	if returningUpdated {
@@ -334,7 +317,7 @@ func dbUpdateReturnOldAndNew(db sqldb.DB, msg proto.Message, msgLastFieldNo int3
 	oldMsg = msg.ProtoReflect().New().Interface()
 	newMsg = msg.ProtoReflect().New().Interface()
 
-	msgFieldsMap := pdbutil.BuildMsgFieldsMap(nil, msgDesc.Fields(), true)
+	msgFieldsMap := pdbutil.GetMessageSchema(msgDesc).AllFieldsLower
 
 	err = dbScan2ProtoMsgPairForDB(db, rows, oldMsg, newMsg, nil, msgFieldsMap)
 
@@ -354,9 +337,10 @@ func dbBuildSqlUpdateOldAndNew(msgobj proto.Message, msgLastFieldNo int32, dbsch
 	dbtableName := sqldb.BuildDbTableName(tableName, dbschema, dbdialect)
 
 	placeholder := dbdialect.Placeholder()
-	primaryKeyFieldNames := pdbutil.GetPrimaryKeyFieldDescs(msgDesc, msgFieldDescs, false)
+	schema := pdbutil.GetMessageSchema(msgDesc)
+	primaryKeys := schema.PrimaryKeys
 
-	if len(primaryKeyFieldNames) == 0 {
+	if len(primaryKeys) == 0 {
 		return "", nil, fmt.Errorf("no primary key field")
 	}
 
@@ -368,14 +352,14 @@ func dbBuildSqlUpdateOldAndNew(msgobj proto.Message, msgLastFieldNo int32, dbsch
 	firstPlaceholder := true
 	sqlParaNo := 1
 
-	for fieldName, fieldDesc := range primaryKeyFieldNames {
+	for _, pk := range primaryKeys {
 		if firstPlaceholder {
 			firstPlaceholder = false
 		} else {
 			sb.WriteString(protosql.SQL_AND)
 		}
 
-		sb.WriteString(fieldName)
+		sb.WriteString(pk.Name)
 		sb.WriteString(protosql.SQL_EQUEAL)
 
 		if placeholder == protosql.SQL_QUESTION {
@@ -386,45 +370,26 @@ func dbBuildSqlUpdateOldAndNew(msgobj proto.Message, msgLastFieldNo int32, dbsch
 			sqlParaNo++
 		}
 
-		val, err := getSQLFieldValue(msgobj, fieldDesc)
+		val, err := getSQLFieldValue(msgobj, pk.Field)
 		if err != nil {
 			return "", nil, err
 		}
 		sqlVals = append(sqlVals, val)
 	}
 
-	// sb.WriteString(protosql.SQL_RIGHT_PARENTHESES)
-	// sb.WriteString(protosql.SQL_UPDATE)
-
 	sb.WriteString(" ) UPDATE ")
 	sb.WriteString(dbtableName)
 	sb.WriteString(" new set ")
-	// sb.WriteString(protosql.SQL_SET)
 
-	valFieldNames := make([]string, 0)
+	valFieldNames := make([]string, 0, len(schema.UpdateFields))
 
-	for fi := 0; fi < msgFieldDescs.Len(); fi++ {
-		field := msgFieldDescs.Get(fi)
-
-		fieldName := string(field.Name())
-
-		if _, ok := primaryKeyFieldNames[fieldName]; ok {
-			// primary key field, skip
+	for _, fieldMeta := range schema.UpdateFields {
+		if msgLastFieldNo > 0 && fieldMeta.Number > msgLastFieldNo {
 			continue
 		}
 
-		fieldPdb, _ := pdbutil.GetPDB(field)
-
-		if !fieldPdb.NeedInUpdate() {
-			continue
-		}
-
-		if msgLastFieldNo > 0 {
-			if int32(field.Number()) > msgLastFieldNo {
-				continue
-			}
-		}
-
+		field := fieldMeta.Field
+		fieldName := fieldMeta.Name
 		valFieldNames = append(valFieldNames, fieldName)
 
 		val, err := getSQLFieldValue(msgobj, field)
@@ -434,13 +399,12 @@ func dbBuildSqlUpdateOldAndNew(msgobj proto.Message, msgLastFieldNo int32, dbsch
 		}
 
 		isValZero := pdbutil.IsZeroValue(val)
-		_, hasDefaultValue := fieldPdb.HasDefaultValue()
 		hasSetDefaultValue := false
-		if !fieldPdb.IsNotNull() && (fieldPdb.IsReference() || fieldPdb.IsZeroAsNull()) && isValZero {
+		if !fieldMeta.IsNotNull && (fieldMeta.IsReference || fieldMeta.IsZeroAsNull) && isValZero {
 			val = pdbutil.NullValue
 			hasSetDefaultValue = true
-		} else if isValZero && hasDefaultValue {
-			val = fieldPdb.DefaultValue2SQLArgs()
+		} else if isValZero && fieldMeta.HasDefaultValue {
+			val = fieldMeta.PDB.DefaultValue2SQLArgs()
 			hasSetDefaultValue = true
 		}
 		if !hasSetDefaultValue {
@@ -450,7 +414,6 @@ func dbBuildSqlUpdateOldAndNew(msgobj proto.Message, msgLastFieldNo int32, dbsch
 			}
 		}
 		sqlVals = append(sqlVals, val)
-
 	}
 
 	if len(valFieldNames) == 0 {
@@ -482,7 +445,7 @@ func dbBuildSqlUpdateOldAndNew(msgobj proto.Message, msgLastFieldNo int32, dbsch
 
 	firstPlaceholder = true
 
-	for fieldName := range primaryKeyFieldNames {
+	for _, pk := range primaryKeys {
 		if firstPlaceholder {
 			firstPlaceholder = false
 		} else {
@@ -490,11 +453,9 @@ func dbBuildSqlUpdateOldAndNew(msgobj proto.Message, msgLastFieldNo int32, dbsch
 		}
 
 		sb.WriteString(" new.")
-		sb.WriteString(fieldName)
-		// sb.WriteString(protosql.SQL_EQUEAL)
+		sb.WriteString(pk.Name)
 		sb.WriteString("=old.")
-		sb.WriteString(fieldName)
-
+		sb.WriteString(pk.Name)
 	}
 
 	sb.WriteString(" RETURNING old.*,new.* ;")
@@ -514,9 +475,10 @@ func dbBuildSqlUpdateOldAndNewNative(msgobj proto.Message, msgLastFieldNo int32,
 	dbtableName := sqldb.BuildDbTableName(tableName, dbschema, dbdialect)
 
 	placeholder := dbdialect.Placeholder()
-	primaryKeyFieldNames := pdbutil.GetPrimaryKeyFieldDescs(msgDesc, msgFieldDescs, false)
+	schema := pdbutil.GetMessageSchema(msgDesc)
+	primaryKeys := schema.PrimaryKeys
 
-	if len(primaryKeyFieldNames) == 0 {
+	if len(primaryKeys) == 0 {
 		return "", nil, fmt.Errorf("no primary key field")
 	}
 
@@ -525,26 +487,16 @@ func dbBuildSqlUpdateOldAndNewNative(msgobj proto.Message, msgLastFieldNo int32,
 	sb.WriteString(dbtableName)
 	sb.WriteString(protosql.SQL_SET)
 
-	valFieldNames := make([]string, 0)
+	valFieldNames := make([]string, 0, len(schema.UpdateFields))
 
 	// Collect updatable fields and values
-	for fi := 0; fi < msgFieldDescs.Len(); fi++ {
-		field := msgFieldDescs.Get(fi)
-		fieldName := string(field.Name())
-
-		if _, ok := primaryKeyFieldNames[fieldName]; ok {
+	for _, fieldMeta := range schema.UpdateFields {
+		if msgLastFieldNo > 0 && fieldMeta.Number > msgLastFieldNo {
 			continue
 		}
 
-		fieldPdb, _ := pdbutil.GetPDB(field)
-		if !fieldPdb.NeedInUpdate() {
-			continue
-		}
-
-		if msgLastFieldNo > 0 && int32(field.Number()) > msgLastFieldNo {
-			continue
-		}
-
+		field := fieldMeta.Field
+		fieldName := fieldMeta.Name
 		valFieldNames = append(valFieldNames, fieldName)
 
 		val, err := getSQLFieldValue(msgobj, field)
@@ -553,13 +505,12 @@ func dbBuildSqlUpdateOldAndNewNative(msgobj proto.Message, msgLastFieldNo int32,
 		}
 
 		isValZero := pdbutil.IsZeroValue(val)
-		_, hasDefaultValue := fieldPdb.HasDefaultValue()
 		hasSetDefaultValue := false
-		if !fieldPdb.IsNotNull() && (fieldPdb.IsReference() || fieldPdb.IsZeroAsNull()) && isValZero {
+		if !fieldMeta.IsNotNull && (fieldMeta.IsReference || fieldMeta.IsZeroAsNull) && isValZero {
 			val = pdbutil.NullValue
 			hasSetDefaultValue = true
-		} else if isValZero && hasDefaultValue {
-			val = fieldPdb.DefaultValue2SQLArgs()
+		} else if isValZero && fieldMeta.HasDefaultValue {
+			val = fieldMeta.PDB.DefaultValue2SQLArgs()
 			hasSetDefaultValue = true
 		}
 		if !hasSetDefaultValue {
@@ -598,13 +549,13 @@ func dbBuildSqlUpdateOldAndNewNative(msgobj proto.Message, msgLastFieldNo int32,
 	// WHERE by primary keys
 	sb.WriteString(protosql.SQL_WHERE)
 	firstPlaceholder = true
-	for fieldName, fieldDesc := range primaryKeyFieldNames {
+	for _, pk := range primaryKeys {
 		if firstPlaceholder {
 			firstPlaceholder = false
 		} else {
 			sb.WriteString(protosql.SQL_AND)
 		}
-		sb.WriteString(fieldName)
+		sb.WriteString(pk.Name)
 		sb.WriteString(protosql.SQL_EQUEAL)
 		if placeholder == protosql.SQL_QUESTION {
 			sb.WriteString(string(protosql.SQL_QUESTION))
@@ -615,7 +566,7 @@ func dbBuildSqlUpdateOldAndNewNative(msgobj proto.Message, msgLastFieldNo int32,
 		}
 
 		// Append PK values after SET values
-		val, err := getSQLFieldValue(msgobj, fieldDesc)
+		val, err := getSQLFieldValue(msgobj, pk.Field)
 		if err != nil {
 			return "", nil, err
 		}

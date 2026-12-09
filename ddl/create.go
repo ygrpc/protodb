@@ -166,26 +166,31 @@ func dbCreateSQL(db *sql.DB, msg proto.Message, dbschema string, tableName strin
 		DepTableSqlItemMap: make(map[string]*TDbTableInitSql),
 	}
 
-	sqlStr := ""
+	var sb strings.Builder
+	sb.Grow(256 + msgFieldDescs.Len()*64)
 
 	if pdbm != nil {
 		for _, presql := range pdbm.SQLPrepend {
-			sqlStr += presql + "\n"
+			sb.WriteString(presql)
+			sb.WriteByte('\n')
 		}
 
 		if withComment {
 			for _, comment := range pdbm.Comment {
-				sqlStr += "-- " + comment + "\n"
+				sb.WriteString("-- ")
+				sb.WriteString(comment)
+				sb.WriteByte('\n')
 			}
 		}
 	}
 
-	sqlStr += protosql.SQL_CREATETABLE + protosql.SQL_IFNOTEXISTS
+	sb.WriteString(protosql.SQL_CREATETABLE)
+	sb.WriteString(protosql.SQL_IFNOTEXISTS)
 
 	dbtableName := sqldb.BuildDbTableName(tableName, dbschema, dbdialect)
-	sqlStr += dbtableName
-	sqlStr += protosql.SQL_LEFT_PARENTHESES
-	sqlStr += "\n"
+	sb.WriteString(dbtableName)
+	sb.WriteString(protosql.SQL_LEFT_PARENTHESES)
+	sb.WriteByte('\n')
 	columnCount := 0
 
 	for i := 0; i < msgFieldDescs.Len(); i++ {
@@ -201,34 +206,38 @@ func dbCreateSQL(db *sql.DB, msg proto.Message, dbschema string, tableName strin
 		if withComment {
 			if len(fieldPdb.Comment) > 0 {
 				for _, comment := range fieldPdb.Comment {
-					sqlStr += "-- " + comment + "\n"
+					sb.WriteString("-- ")
+					sb.WriteString(comment)
+					sb.WriteByte('\n')
 				}
 			}
 		}
 
 		columnCount++
-		sqlStr += fieldname + " "
+		sb.WriteString(fieldname)
+		sb.WriteByte(' ')
 		sqlTypeStr := getSqlTypeStr(fieldMsg, fieldPdb, dbdialect)
-		sqlStr += sqlTypeStr
+		sb.WriteString(sqlTypeStr)
 
 		if fieldPdb.IsPrimary() {
 
 		} else {
 			if fieldDesc.IsMap() {
-				sqlStr += protosql.NOT_NULL
+				sb.WriteString(protosql.NOT_NULL)
 			} else if fieldDesc.IsList() {
-				sqlStr += protosql.NOT_NULL
+				sb.WriteString(protosql.NOT_NULL)
 			} else {
 				if fieldPdb.NotNull {
-					sqlStr += protosql.NOT_NULL
+					sb.WriteString(protosql.NOT_NULL)
 				} else {
-					sqlStr += protosql.NULL
+					sb.WriteString(protosql.NULL)
 				}
 			}
 		}
 
 		if len(fieldPdb.Reference) > 0 {
-			sqlStr += protosql.REFERENCES + fieldPdb.Reference
+			sb.WriteString(protosql.REFERENCES)
+			sb.WriteString(fieldPdb.Reference)
 			if checkRefference {
 				err := addRefferenceDepSqlForCreate(initSqlItem, fieldPdb.Reference, db, withComment, builtInitSqlMap)
 				if err != nil {
@@ -239,57 +248,73 @@ func dbCreateSQL(db *sql.DB, msg proto.Message, dbschema string, tableName strin
 
 		if fieldDesc.IsList() {
 			if len(fieldPdb.DefaultValue) > 0 {
-				sqlStr += protosql.DEFAULT + normalizeUserDefaultValue(fieldPdb.DefaultValue, dbdialect, sqlTypeStr)
+				sb.WriteString(protosql.DEFAULT)
+				sb.WriteString(normalizeUserDefaultValue(fieldPdb.DefaultValue, dbdialect, sqlTypeStr))
 			} else {
 				if dbdialect == sqldb.Postgres {
 					if fieldDesc.Kind() == protoreflect.MessageKind || sqlTypeStr == "jsonb" {
-						sqlStr += protosql.DEFAULT + "'[]'::" + sqlTypeStr
+						sb.WriteString(protosql.DEFAULT)
+						sb.WriteString("'[]'::")
+						sb.WriteString(sqlTypeStr)
 					} else {
-						sqlStr += protosql.DEFAULT + "'{}'::" + sqlTypeStr
+						sb.WriteString(protosql.DEFAULT)
+						sb.WriteString("'{}'::")
+						sb.WriteString(sqlTypeStr)
 					}
 				} else if dbdialect == sqldb.Mysql {
 					if fieldDesc.Kind() == protoreflect.MessageKind || sqlTypeStr == "json" {
-						sqlStr += protosql.DEFAULT + "(CAST('[]' AS JSON))"
+						sb.WriteString(protosql.DEFAULT)
+						sb.WriteString("(CAST('[]' AS JSON))")
 					} else {
-						sqlStr += protosql.DEFAULT + "(CAST('{}' AS JSON))"
+						sb.WriteString(protosql.DEFAULT)
+						sb.WriteString("(CAST('{}' AS JSON))")
 					}
 				} else {
-					sqlStr += protosql.DEFAULT + "'[]'"
+					sb.WriteString(protosql.DEFAULT)
+					sb.WriteString("'[]'")
 				}
 			}
 		} else if fieldDesc.IsMap() {
 			if len(fieldPdb.DefaultValue) > 0 {
-				sqlStr += protosql.DEFAULT + normalizeUserDefaultValue(fieldPdb.DefaultValue, dbdialect, sqlTypeStr)
+				sb.WriteString(protosql.DEFAULT)
+				sb.WriteString(normalizeUserDefaultValue(fieldPdb.DefaultValue, dbdialect, sqlTypeStr))
 			} else {
 				switch dbdialect {
 				case sqldb.Postgres:
-					sqlStr += protosql.DEFAULT + "'{}'::" + sqlTypeStr
+					sb.WriteString(protosql.DEFAULT)
+					sb.WriteString("'{}'::")
+					sb.WriteString(sqlTypeStr)
 				case sqldb.Mysql:
-					sqlStr += protosql.DEFAULT + "(CAST('{}' AS JSON))"
+					sb.WriteString(protosql.DEFAULT)
+					sb.WriteString("(CAST('{}' AS JSON))")
 				case sqldb.SQLite:
-					sqlStr += protosql.DEFAULT + "'{}'"
+					sb.WriteString(protosql.DEFAULT)
+					sb.WriteString("'{}'")
 				default:
-					sqlStr += protosql.DEFAULT + "'{}'"
+					sb.WriteString(protosql.DEFAULT)
+					sb.WriteString("'{}'")
 				}
 			}
 		} else if len(fieldPdb.DefaultValue) > 0 {
-			sqlStr += protosql.DEFAULT +
-				TryAddQuote2DefaultValue(fieldDesc.Kind(), fieldPdb.DefaultValue)
-
+			sb.WriteString(protosql.DEFAULT)
+			sb.WriteString(TryAddQuote2DefaultValue(fieldDesc.Kind(), fieldPdb.DefaultValue))
 		}
 
 		for _, s := range fieldPdb.SQLAppend {
-			sqlStr += s + "\n"
+			sb.WriteString(s)
+			sb.WriteByte('\n')
 		}
 
-		sqlStr += protosql.SQL_COMMA + "\n"
+		sb.WriteString(protosql.SQL_COMMA)
+		sb.WriteByte('\n')
 
 		for _, s := range fieldPdb.SQLAppendsEnd {
-			sqlStr += s + "\n"
+			sb.WriteString(s)
+			sb.WriteByte('\n')
 		}
-
 	}
 
+	sqlStr := sb.String()
 	// remove last comma
 	if columnCount > 0 {
 		commaPos := len(sqlStr) - 1
@@ -306,40 +331,51 @@ func dbCreateSQL(db *sql.DB, msg proto.Message, dbschema string, tableName strin
 		}
 	}
 
+	var tail strings.Builder
+	tail.Grow(len(sqlStr) + 128)
+	tail.WriteString(sqlStr)
+
 	// primary keys
 	if len(primarykeys) > 0 {
-		sqlStr += protosql.SQL_COMMA + protosql.SQL_PRIMARYKEY + protosql.SQL_LEFT_PARENTHESES
-		for _, protofield := range primarykeys {
-			fieldname := string(protofield.Name())
-			sqlStr += fieldname + ","
+		tail.WriteString(protosql.SQL_COMMA)
+		tail.WriteString(protosql.SQL_PRIMARYKEY)
+		tail.WriteString(protosql.SQL_LEFT_PARENTHESES)
+		for i, protofield := range primarykeys {
+			if i > 0 {
+				tail.WriteByte(',')
+			}
+			tail.WriteString(string(protofield.Name()))
 		}
-		sqlStr = sqlStr[:len(sqlStr)-1] + protosql.SQL_RIGHT_PARENTHESES
+		tail.WriteString(protosql.SQL_RIGHT_PARENTHESES)
 	}
 
 	for _, s := range pdbm.SQLAppend {
-		sqlStr += s + "\n"
+		tail.WriteString(s)
+		tail.WriteByte('\n')
 	}
 
-	sqlStr += protosql.SQL_RIGHT_PARENTHESES
+	tail.WriteString(protosql.SQL_RIGHT_PARENTHESES)
 
 	for _, s := range pdbm.SQLAppendsAfter {
-		sqlStr += s + "\n"
+		tail.WriteString(s)
+		tail.WriteByte('\n')
 	}
 
-	sqlStr += protosql.SQL_SEMICOLON
+	tail.WriteString(protosql.SQL_SEMICOLON)
 
 	uniqueKeySql := createUniqueKeySql(dbtableName, uniquekeysMap, dbdialect)
 	if len(uniqueKeySql) > 0 {
 		//new line
-		sqlStr += "\n"
-		sqlStr += uniqueKeySql
+		tail.WriteByte('\n')
+		tail.WriteString(uniqueKeySql)
 	}
 
 	for _, s := range pdbm.SQLAppendsEnd {
-		sqlStr += s + "\n"
+		tail.WriteString(s)
+		tail.WriteByte('\n')
 	}
 
-	initSqlItem.SqlStr = append(initSqlItem.SqlStr, sqlStr)
+	initSqlItem.SqlStr = append(initSqlItem.SqlStr, tail.String())
 	return initSqlItem, nil
 }
 

@@ -254,10 +254,14 @@ func HandleTableQuery(ctx context.Context, meta http.Header, req *protodb.TableQ
 	var respBatchSize int32 = 0
 	respMsgByteSize := 0
 	maxMsgByteSize := 1024 * 1024
+	initBatchCap := int(batchSize)
+	if initBatchCap > 64 {
+		initBatchCap = 64
+	}
 	resp := &protodb.QueryResp{
 		ResponseNo:  respNo,
 		MsgFormat:   TableQueryReq.MsgFormat,
-		MsgBytes:    nil,
+		MsgBytes:    make([][]byte, 0, initBatchCap),
 		ResponseEnd: false,
 	}
 	err = crud.DbTableQueryWithPermissionContext(ctx, db, dbmsg, TableQueryReq, permissionSqlStr, permissionSqlVals, func(resultMsg proto.Message) error {
@@ -283,7 +287,7 @@ func HandleTableQuery(ctx context.Context, meta http.Header, req *protodb.TableQ
 			resp = &protodb.QueryResp{
 				ResponseNo:  respNo,
 				MsgFormat:   TableQueryReq.MsgFormat,
-				MsgBytes:    nil,
+				MsgBytes:    make([][]byte, 0, initBatchCap),
 				ResponseEnd: false,
 			}
 		}

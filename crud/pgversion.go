@@ -3,9 +3,12 @@ package crud
 import (
 	"database/sql"
 	"errors"
+	"runtime"
+	"strings"
+	"weak"
+
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/ygrpc/protodb/sqldb"
-	"strings"
 )
 
 type TpgVersion struct {
@@ -16,7 +19,7 @@ type TpgVersion struct {
 var emptyPgVersion = TpgVersion{}
 var errPgVersionNotFound = errors.New("pg version not found")
 
-var pgversionMap = xsync.NewMap[*sql.DB, TpgVersion]()
+var pgversionMap = xsync.NewMap[weak.Pointer[sql.DB], TpgVersion]()
 
 // GetPgVersion gets the PostgreSQL version from cache or database.
 // db can be *sql.DB, *sql.Tx or sqldb.DB for transaction support.
@@ -39,7 +42,7 @@ func GetPgVersion(db sqldb.DB) (version TpgVersion, err error) {
 
 	// Check cache if we have a valid cache key
 	if cacheKey != nil {
-		if v, ok := pgversionMap.Load(cacheKey); ok {
+		if v, ok := pgversionMap.Load(weak.Make(cacheKey)); ok {
 			return v, nil
 		}
 	}
@@ -75,7 +78,12 @@ func GetPgVersion(db sqldb.DB) (version TpgVersion, err error) {
 
 	// Cache the result if we have a valid cache key
 	if cacheKey != nil {
-		pgversionMap.Store(cacheKey, pgversion)
+		key := weak.Make(cacheKey)
+		if _, loaded := pgversionMap.LoadOrStore(key, pgversion); !loaded {
+			runtime.AddCleanup(cacheKey, func(k weak.Pointer[sql.DB]) {
+				pgversionMap.Delete(k)
+			}, key)
+		}
 	}
 
 	return pgversion, nil

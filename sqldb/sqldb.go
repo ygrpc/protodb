@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"log"
 	"reflect"
+	"runtime"
 	"strconv"
 	"time"
+	"weak"
 
 	"github.com/ygrpc/protodb/protosql"
 
@@ -29,7 +31,13 @@ type TDBDialectCacheItem struct {
 	CacheTime   time.Time
 }
 
-var dbDialectCache *xsync.Map[*sql.DB, TDBDialectCacheItem] = xsync.NewMap[*sql.DB, TDBDialectCacheItem]()
+type dbDialectCacheEntry struct {
+	Dialect     TDBDialect
+	Placeholder protosql.SQLPlaceholder
+	CacheTime   time.Time
+}
+
+var dbDialectCache = xsync.NewMap[weak.Pointer[sql.DB], dbDialectCacheEntry]()
 
 // Placeholder get placeholder of db dialect
 func (this TDBDialect) Placeholder() protosql.SQLPlaceholder {
@@ -94,48 +102,63 @@ func GetDBPlaceholder(db *sql.DB) protosql.SQLPlaceholder {
 	return dialect.Placeholder()
 }
 
-// GetDBPlaceholderCache get placeholder of sql.db and cache it by db handle.
-func GetDBPlaceholderCache(db *sql.DB) (protosql.SQLPlaceholder, TDBDialectCacheItem) {
-	if item, ok := dbDialectCache.Load(db); ok {
-		return item.Placeholder, item
+func loadOrStoreDBDialectCache(db *sql.DB) TDBDialectCacheItem {
+	if db == nil {
+		return TDBDialectCacheItem{
+			Dialect:     Unknown,
+			Placeholder: Unknown.Placeholder(),
+			CacheTime:   time.Now(),
+		}
+	}
+	key := weak.Make(db)
+	if entry, ok := dbDialectCache.Load(key); ok {
+		return TDBDialectCacheItem{
+			DB:          db,
+			Dialect:     entry.Dialect,
+			Placeholder: entry.Placeholder,
+			CacheTime:   entry.CacheTime,
+		}
 	}
 
 	dialect := GetDBDialect(db)
-	placeholder := dialect.Placeholder()
-
-	item := TDBDialectCacheItem{
-		DB:          db,
-		Dialect:     dialect,
-		Placeholder: placeholder,
-		CacheTime:   time.Now(),
-	}
-
-	dbDialectCache.Store(db, item)
-
-	return placeholder, item
-}
-
-// GetDBDialectCache gets the dialect of sql.db and caches it by db handle.
-func GetDBDialectCache(db *sql.DB) (TDBDialect, TDBDialectCacheItem) {
-	if item, ok := dbDialectCache.Load(db); ok {
-		return item.Dialect, item
-	}
-
-	dialect := GetDBDialect(db)
-	item := TDBDialectCacheItem{
-		DB:          db,
+	entry := dbDialectCacheEntry{
 		Dialect:     dialect,
 		Placeholder: dialect.Placeholder(),
 		CacheTime:   time.Now(),
 	}
+	if actual, loaded := dbDialectCache.LoadOrStore(key, entry); loaded {
+		entry = actual
+	} else {
+		runtime.AddCleanup(db, func(k weak.Pointer[sql.DB]) {
+			dbDialectCache.Delete(k)
+		}, key)
+	}
+	return TDBDialectCacheItem{
+		DB:          db,
+		Dialect:     entry.Dialect,
+		Placeholder: entry.Placeholder,
+		CacheTime:   entry.CacheTime,
+	}
+}
 
-	dbDialectCache.Store(db, item)
-	return dialect, item
+// GetDBPlaceholderCache get placeholder of sql.db and cache it by db handle.
+func GetDBPlaceholderCache(db *sql.DB) (protosql.SQLPlaceholder, TDBDialectCacheItem) {
+	item := loadOrStoreDBDialectCache(db)
+	return item.Placeholder, item
+}
+
+// GetDBDialectCache gets the dialect of sql.db and caches it by db handle.
+func GetDBDialectCache(db *sql.DB) (TDBDialect, TDBDialectCacheItem) {
+	item := loadOrStoreDBDialectCache(db)
+	return item.Dialect, item
 }
 
 // clear db dialect cache
 func ClearDBDialectCache(db *sql.DB) bool {
-	_, ok := dbDialectCache.LoadAndDelete(db)
+	if db == nil {
+		return false
+	}
+	_, ok := dbDialectCache.LoadAndDelete(weak.Make(db))
 	return ok
 }
 

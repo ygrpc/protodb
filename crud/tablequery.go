@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -23,14 +24,15 @@ type TqueryItem struct {
 }
 
 // DbTableQuery executes a TableQueryReq and calls fn once for every matching row.
-// msg is used as the row prototype; each callback receives a newly allocated message.
+// msg is used as the row prototype; a single message instance is reused across rows via
+// proto.Reset, so fn must not retain the pointer after returning (use proto.Clone or DbTableQueryList).
 func DbTableQuery(db sqldb.DB, msg proto.Message, req *protodb.TableQueryReq, fn func(proto.Message) error) error {
 	return DbTableQueryContext(context.Background(), db, msg, req, fn)
 }
 
 // DbTableQueryContext is the context-aware variant of DbTableQuery.
 func DbTableQueryContext(ctx context.Context, db sqldb.DB, msg proto.Message, req *protodb.TableQueryReq, fn func(proto.Message) error) error {
-	return dbTableQueryContext(ctx, db, msg, req, "", nil, fn)
+	return dbTableQueryContext(ctx, db, msg, req, "", nil, true, fn)
 }
 
 // DbTableQueryWithPermission executes a TableQueryReq with an additional trusted
@@ -41,11 +43,13 @@ func DbTableQueryWithPermission(db sqldb.DB, msg proto.Message, req *protodb.Tab
 }
 
 // DbTableQueryWithPermissionContext is the context-aware permission-aware variant.
+// A single message instance is reused across rows via proto.Reset, so fn must not
+// retain the pointer after returning.
 func DbTableQueryWithPermissionContext(ctx context.Context, db sqldb.DB, msg proto.Message, req *protodb.TableQueryReq, permissionSQL string, permissionArgs []any, fn func(proto.Message) error) error {
-	return dbTableQueryContext(ctx, db, msg, req, permissionSQL, permissionArgs, fn)
+	return dbTableQueryContext(ctx, db, msg, req, permissionSQL, permissionArgs, true, fn)
 }
 
-func dbTableQueryContext(ctx context.Context, db sqldb.DB, msg proto.Message, req *protodb.TableQueryReq, permissionSQL string, permissionArgs []any, fn func(proto.Message) error) error {
+func dbTableQueryContext(ctx context.Context, db sqldb.DB, msg proto.Message, req *protodb.TableQueryReq, permissionSQL string, permissionArgs []any, reuseMsg bool, fn func(proto.Message) error) error {
 	if msg == nil {
 		return fmt.Errorf("table query message is nil")
 	}
@@ -69,17 +73,30 @@ func dbTableQueryContext(ctx context.Context, db sqldb.DB, msg proto.Message, re
 
 	resultColumns := req.ResultColumnNames
 	useAllFields := len(resultColumns) == 0 || (len(resultColumns) == 1 && resultColumns[0] == "*")
-	fieldNames := resultColumns
+	var fieldNames []string
+	var msgFieldsMap map[string]protoreflect.FieldDescriptor
 	if useAllFields {
-		fieldNames = nil
+		msgFieldsMap = pdbutil.GetMessageSchema(msgDesc).AllFieldsLower
+	} else {
+		fieldNames = resultColumns
+		msgFieldsMap = pdbutil.BuildMsgFieldsMap(fieldNames, msgDesc.Fields(), true)
 	}
-	msgFieldsMap := pdbutil.BuildMsgFieldsMap(fieldNames, msgDesc.Fields(), true)
 	rowScanner, err := NewDbRowScannerForDB(db, rows, msg, fieldNames, msgFieldsMap)
 	if err != nil {
 		return err
 	}
+	var reusedRowMsg proto.Message
+	if reuseMsg {
+		reusedRowMsg = msg.ProtoReflect().New().Interface()
+	}
 	for rows.Next() {
-		rowMsg := msg.ProtoReflect().New().Interface()
+		var rowMsg proto.Message
+		if reuseMsg {
+			proto.Reset(reusedRowMsg)
+			rowMsg = reusedRowMsg
+		} else {
+			rowMsg = msg.ProtoReflect().New().Interface()
+		}
 		if err := rowScanner.Scan(rows, rowMsg); err != nil {
 			return err
 		}
@@ -93,7 +110,7 @@ func dbTableQueryContext(ctx context.Context, db sqldb.DB, msg proto.Message, re
 // DbTableQueryList executes a TableQueryReq and collects all matching rows.
 func DbTableQueryList(db sqldb.DB, msg proto.Message, req *protodb.TableQueryReq) ([]proto.Message, error) {
 	result := make([]proto.Message, 0)
-	err := DbTableQuery(db, msg, req, func(row proto.Message) error {
+	err := dbTableQueryContext(context.Background(), db, msg, req, "", nil, false, func(row proto.Message) error {
 		result = append(result, row)
 		return nil
 	})
@@ -146,8 +163,10 @@ func TableQueryBuildSql(db sqldb.DB, msgDesc protoreflect.MessageDescriptor, tab
 			}
 		}
 
-		// Add conditions from where map
-		for fieldName, fieldValue := range tableQueryReq.Where {
+		// Add conditions from where map in deterministic order for prepared statement caching
+		whereKeys := sortedMapKeys(tableQueryReq.Where)
+		for _, fieldName := range whereKeys {
+			fieldValue := tableQueryReq.Where[fieldName]
 			if !firstPlaceholder {
 				sb.WriteString(protosql.SQL_AND)
 			}
@@ -178,7 +197,9 @@ func TableQueryBuildSql(db sqldb.DB, msgDesc protoreflect.MessageDescriptor, tab
 			sb.WriteString(protosql.SQL_WHERE)
 		}
 
-		for fieldname, fieldValue := range tableQueryReq.Where2 {
+		where2Keys := sortedMapKeys(tableQueryReq.Where2)
+		for _, fieldname := range where2Keys {
+			fieldValue := tableQueryReq.Where2[fieldname]
 			fieldWhereOperator, ok := tableQueryReq.Where2Operator[fieldname]
 			if !ok {
 				return "", nil, fmt.Errorf("where2 field %s has no operator provided", fieldname)
@@ -752,6 +773,17 @@ func postgresScalarQueryArg(kind protoreflect.Kind, value any) (any, error) {
 		}
 	}
 	return value, nil
+}
+
+func sortedMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	if len(keys) > 1 {
+		slices.Sort(keys)
+	}
+	return keys
 }
 
 func WhereOperator2Str(fieldop protodb.WhereOperator) string {

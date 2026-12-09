@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/ygrpc/protodb/sqldb"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -222,6 +223,36 @@ type pgxStringArrayReceiver struct {
 	index      int
 }
 
+type pgxStringArrayFieldKey struct {
+	msgType     reflect.Type
+	fieldNumber protoreflect.FieldNumber
+}
+
+var pgxStringArrayFieldCache = xsync.NewMap[pgxStringArrayFieldKey, int]()
+
+func lookupPGXStringArrayFieldIndex(t reflect.Type, fieldNumber protoreflect.FieldNumber) int {
+	key := pgxStringArrayFieldKey{msgType: t, fieldNumber: fieldNumber}
+	if idx, ok := pgxStringArrayFieldCache.Load(key); ok {
+		return idx
+	}
+	wantNumber := strconv.Itoa(int(fieldNumber))
+	found := -1
+	for i := 0; i < t.Elem().NumField(); i++ {
+		f := t.Elem().Field(i)
+		if f.PkgPath != "" || f.Type != reflect.TypeFor[[]string]() {
+			continue
+		}
+		_, rest, _ := strings.Cut(f.Tag.Get("protobuf"), ",")
+		number, _, _ := strings.Cut(rest, ",")
+		if number == wantNumber {
+			found = i
+			break
+		}
+	}
+	pgxStringArrayFieldCache.Store(key, found)
+	return found
+}
+
 func newPGXStringArrayReceiver(r *protoFieldReceiver) *pgxStringArrayReceiver {
 	if !r.fd.IsList() || r.fd.Kind() != protoreflect.StringKind {
 		return nil
@@ -233,19 +264,11 @@ func newPGXStringArrayReceiver(r *protoFieldReceiver) *pgxStringArrayReceiver {
 	if reflect.TypeOf(r.msg.ProtoReflect().Interface()) != t {
 		return nil // A wrapper exposing another message's reflection.
 	}
-	wantNumber := strconv.Itoa(int(r.fd.Number()))
-	for i := 0; i < t.Elem().NumField(); i++ {
-		f := t.Elem().Field(i)
-		if f.PkgPath != "" || f.Type != reflect.TypeFor[[]string]() {
-			continue
-		}
-		_, rest, _ := strings.Cut(f.Tag.Get("protobuf"), ",")
-		number, _, _ := strings.Cut(rest, ",")
-		if number == wantNumber {
-			return &pgxStringArrayReceiver{receiver: r, msgType: t, fieldIndex: i}
-		}
+	idx := lookupPGXStringArrayFieldIndex(t, r.fd.Number())
+	if idx < 0 {
+		return nil
 	}
-	return nil
+	return &pgxStringArrayReceiver{receiver: r, msgType: t, fieldIndex: idx}
 }
 
 func (r *pgxStringArrayReceiver) bind(msg proto.Message) { r.receiver.msg = msg }

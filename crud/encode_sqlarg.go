@@ -1,17 +1,64 @@
 package crud
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
 	"reflect"
+	"sort"
+	"sync"
 
 	"github.com/ygrpc/protodb/sqldb"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
+
+const maxPooledJSONBufCap = 64 * 1024
+
+var jsonEncodeBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 256))
+	},
+}
+
+func acquireJSONEncodeBuf() *bytes.Buffer {
+	buf := jsonEncodeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func releaseJSONEncodeBuf(buf *bytes.Buffer) {
+	if buf.Cap() <= maxPooledJSONBufCap {
+		buf.Reset()
+		jsonEncodeBufPool.Put(buf)
+	}
+}
+
+func writeJSONKey(buf *bytes.Buffer, s string) error {
+	needsEscape := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' || c >= 0x80 {
+			needsEscape = true
+			break
+		}
+	}
+	if !needsEscape {
+		buf.WriteByte('"')
+		buf.WriteString(s)
+		buf.WriteByte('"')
+		return nil
+	}
+	b, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	buf.Write(b)
+	return nil
+}
 
 func EncodeSQLArg(fieldDesc protoreflect.FieldDescriptor, dialect sqldb.TDBDialect, goValue any) (any, error) {
 	if goValue == nil {
@@ -77,9 +124,14 @@ func protoMessageFromValue(v any) (proto.Message, bool) {
 	return nil, false
 }
 
+type encodedSQLMapEntry struct {
+	key string
+	val json.RawMessage
+}
+
 func encodeSQLMapArg(fieldDesc protoreflect.FieldDescriptor, goValue any) (any, error) {
-	out := make(map[string]json.RawMessage)
 	valDesc := fieldDesc.MapValue()
+	entries := make([]encodedSQLMapEntry, 0)
 
 	if mapValue, ok := goValue.(protoreflect.Map); ok {
 		var rangeErr error
@@ -89,9 +141,16 @@ func encodeSQLMapArg(fieldDesc protoreflect.FieldDescriptor, goValue any) (any, 
 				rangeErr = err
 				return false
 			}
-			if keep {
-				out[fmt.Sprint(key.Interface())] = raw
+			if !keep {
+				return true
 			}
+			var keyStr string
+			if s, ok := key.Interface().(string); ok {
+				keyStr = s
+			} else {
+				keyStr = fmt.Sprint(key.Interface())
+			}
+			entries = append(entries, encodedSQLMapEntry{key: keyStr, val: raw})
 			return true
 		})
 		if rangeErr != nil {
@@ -105,13 +164,14 @@ func encodeSQLMapArg(fieldDesc protoreflect.FieldDescriptor, goValue any) (any, 
 		if v.Kind() != reflect.Map {
 			return nil, fmt.Errorf("map field value must be map, got %T", goValue)
 		}
-		if v.IsNil() {
-			v = reflect.MakeMap(v.Type())
+		if v.IsNil() || v.Len() == 0 {
+			return "{}", nil
 		}
 
-		for _, k := range v.MapKeys() {
-			keyStr := fmt.Sprint(k.Interface())
-			mv := v.MapIndex(k)
+		iter := v.MapRange()
+		for iter.Next() {
+			k := iter.Key()
+			mv := iter.Value()
 			if !mv.IsValid() {
 				continue
 			}
@@ -119,17 +179,35 @@ func encodeSQLMapArg(fieldDesc protoreflect.FieldDescriptor, goValue any) (any, 
 			if err != nil {
 				return nil, err
 			}
-			if keep {
-				out[keyStr] = raw
+			if !keep {
+				continue
 			}
+			var keyStr string
+			if k.Kind() == reflect.String {
+				keyStr = k.String()
+			} else {
+				keyStr = fmt.Sprint(k.Interface())
+			}
+			entries = append(entries, encodedSQLMapEntry{key: keyStr, val: raw})
 		}
 	}
 
-	b, err := json.Marshal(out)
-	if err != nil {
-		return nil, err
+	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+	buf := acquireJSONEncodeBuf()
+	defer releaseJSONEncodeBuf(buf)
+	buf.WriteByte('{')
+	for i, entry := range entries {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		if err := writeJSONKey(buf, entry.key); err != nil {
+			return nil, err
+		}
+		buf.WriteByte(':')
+		buf.Write(entry.val)
 	}
-	return string(b), nil
+	buf.WriteByte('}')
+	return buf.String(), nil
 }
 
 func protoreflectMapValueInterface(valDesc protoreflect.FieldDescriptor, value protoreflect.Value) any {
@@ -230,10 +308,13 @@ func encodeSQLListArg(fieldDesc protoreflect.FieldDescriptor, dialect sqldb.TDBD
 }
 
 func encodeProtoReflectMessageList(listValue protoreflect.List) (any, error) {
-	raws := make([]json.RawMessage, 0, listValue.Len())
+	buf := acquireJSONEncodeBuf()
+	defer releaseJSONEncodeBuf(buf)
+	buf.WriteByte('[')
+	first := true
 	for i := 0; i < listValue.Len(); i++ {
 		msg := listValue.Get(i).Message()
-		if msg == nil {
+		if msg == nil || !msg.IsValid() {
 			continue
 		}
 		pm := msg.Interface()
@@ -244,13 +325,14 @@ func encodeProtoReflectMessageList(listValue protoreflect.List) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		raws = append(raws, json.RawMessage(b))
+		if !first {
+			buf.WriteByte(',')
+		}
+		first = false
+		buf.Write(b)
 	}
-	b, err := json.Marshal(raws)
-	if err != nil {
-		return nil, err
-	}
-	return string(b), nil
+	buf.WriteByte(']')
+	return buf.String(), nil
 }
 
 func encodeReflectMessageList(goValue any) (any, error) {
@@ -258,7 +340,10 @@ func encodeReflectMessageList(goValue any) (any, error) {
 	if !val.IsValid() || val.Kind() != reflect.Slice {
 		return nil, fmt.Errorf("repeated message value must be slice, got %T", goValue)
 	}
-	raws := make([]json.RawMessage, 0, val.Len())
+	buf := acquireJSONEncodeBuf()
+	defer releaseJSONEncodeBuf(buf)
+	buf.WriteByte('[')
+	first := true
 	for i := 0; i < val.Len(); i++ {
 		e := val.Index(i)
 		if e.Kind() == reflect.Pointer && e.IsNil() {
@@ -275,13 +360,14 @@ func encodeReflectMessageList(goValue any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		raws = append(raws, json.RawMessage(b))
+		if !first {
+			buf.WriteByte(',')
+		}
+		first = false
+		buf.Write(b)
 	}
-	b, err := json.Marshal(raws)
-	if err != nil {
-		return nil, err
-	}
-	return string(b), nil
+	buf.WriteByte(']')
+	return buf.String(), nil
 }
 
 func protoReflectScalarListToGoSlice(kind protoreflect.Kind, listValue protoreflect.List) (any, error) {

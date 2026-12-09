@@ -484,3 +484,79 @@ func TestSetFieldPointerAndOptionalFields(t *testing.T) {
 		t.Fatal("expected overflow error for optional int32")
 	}
 }
+
+func TestGetMessageSchemaCachesAndOrdersPrimaryKeys(t *testing.T) {
+	pkOpts := &descriptorpb.FieldOptions{}
+	proto.SetExtension(pkOpts, protodb.E_Pdb, &protodb.PDBField{Primary: true})
+
+	fd, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name:    testStringPtr("schema_pk_order.proto"),
+		Package: testStringPtr("schematest"),
+		Syntax:  testStringPtr("proto3"),
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: testStringPtr("Composite"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:    testStringPtr("tenant_id"),
+						Number:  testInt32Ptr(3),
+						Label:   descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:    descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
+						Options: pkOpts,
+					},
+					{
+						Name:    testStringPtr("user_id"),
+						Number:  testInt32Ptr(1),
+						Label:   descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:    descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
+						Options: pkOpts,
+					},
+					{
+						Name:   testStringPtr("name"),
+						Number: testInt32Ptr(2),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+					},
+				},
+			},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("protodesc.NewFile: %v", err)
+	}
+
+	msgDesc := fd.Messages().ByName("Composite")
+	schema1 := GetMessageSchema(msgDesc)
+	schema2 := GetMessageSchema(msgDesc)
+	if schema1 != schema2 {
+		t.Fatal("expected GetMessageSchema to return cached pointer")
+	}
+	if len(schema1.PrimaryKeys) != 2 || schema1.PrimaryKeys[0].Name != "user_id" || schema1.PrimaryKeys[1].Name != "tenant_id" {
+		t.Fatalf("unexpected primary key order: %#v", schema1.PrimaryKeys)
+	}
+	if len(schema1.UpdateFields) != 1 || schema1.UpdateFields[0].Name != "name" {
+		t.Fatalf("unexpected update fields: %#v", schema1.UpdateFields)
+	}
+}
+
+func TestHasFieldUsesCache(t *testing.T) {
+	type sample struct {
+		Exported string
+		hidden   string
+	}
+	s := &sample{}
+	for i := 0; i < 2; i++ {
+		ok, err := HasField(s, "Exported")
+		if err != nil || !ok {
+			t.Fatalf("HasField(Exported) = (%v, %v), want (true, nil)", ok, err)
+		}
+		ok, err = HasField(s, "hidden")
+		if err != nil || ok {
+			t.Fatalf("HasField(hidden) = (%v, %v), want (false, nil)", ok, err)
+		}
+		ok, err = HasField(s, "Missing")
+		if err != nil || ok {
+			t.Fatalf("HasField(Missing) = (%v, %v), want (false, nil)", ok, err)
+		}
+	}
+}
